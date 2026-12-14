@@ -1,0 +1,24 @@
+# Build tree: every bench binary, the tokenizer, logs and dumped reference data
+# (build/ also holds the multi-GB golden dumps and llama.cpp reference output).
+/build/
+
+# hipcc -save-temps intermediates that land next to the sources
+*.hipi
+*.hipfb
+*.bc
+*.o
+*.out
+*.resolution.txt
+*.dasc
+*.s
+
+# rocprofv3 / rocminfo output (tools/prof.py)
+*_results.db
+/archlinux/
+/results.db
+/results.json
+/results.sysinfo.txt
+
+# python
+__pycache__/
+*.pyc

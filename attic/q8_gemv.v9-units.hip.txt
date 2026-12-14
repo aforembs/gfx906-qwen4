@@ -1,0 +1,210 @@
+// llmgine attic: k_gemv_q8s_batch_v9, kept as a measured counter-example (R8).
+//
+// Idea: the R8 ablation said the LDS activation reads cost 19 us of a 62 us
+// kernel, and v7 reads a lane's 8 ints as two int4s at a 32-byte lane stride --
+// which is a 2-way bank conflict (lanes 0 and 4 share banks) and, at the DRAM
+// end, half a 32-byte sector per request.  So change the unit from a 32-byte Q8
+// block to a 16-byte half-block: lane l reads bytes [16l, 16l+16), which covers
+// all 32 banks in every group of 8, and 32 lanes then read 512 contiguous bytes.
+//
+// It is *worse*, and the reason is instructive: the arithmetic may be cheaper but
+// the code is not.  The unit index is no longer a compile-time multiple of the
+// block size, so every read needs its own address add and its own bound check:
+// measured VALU 1.42M -> 1.63M, LDS 379k -> 426k, SALU 241k -> 411k, FLAT 87k ->
+// 113k, i.e. +17% instructions for -17% dots.
+//
+//   6144x2560 batch 8: v7 59 us  v9 87 us   (0.68x)
+//   6144x2560 batch 4: v7 34 us  v9 47 us   (0.72x)
+//   6144x640  batch 8: v7 22 us  v9 29 us   (0.76x)
+//
+// So: the LDS term is ~63% of its bandwidth floor (12 us of 19) and the bank
+// conflict is not worth 17% more instructions to remove.  The ablation numbers
+// stand, the inference from them did not.
+// ---------------------------------------------------------------------------
+
+// ---- v9: 16-byte units per lane, so both memories are happy (R8)
+//
+// The R8 ablation of v7 (6144x2560 batch 8, 62 us) split the time into
+// weights 22 us, LDS activation 19 us, reduction 8 us, dots 11 us -- additive,
+// so nothing overlaps and each piece is worth attacking on its own.  Two of them
+// are the *granularity*, not the count:
+//
+//   * LDS: v7 reads a lane's 8 ints as two int4s at a 32-byte lane stride, so
+//     lanes 0 and 4 hit the same banks -- 2-way conflicted, ~16 cycles per LDS
+//     instruction instead of 8.  The trailing scale read is a broadcast and fine.
+//   * DRAM: the same 32-byte stride means each 16-byte request uses half of a
+//     32-byte sector, and the other half is a separate request (r5_pattern's
+//     "block" pattern already pays this; it is why 245 GB/s became the number).
+//
+// v9 changes the unit from a 32-byte Q8 block to a 16-byte half-block, which is
+// just 4 ints = one V_DOT4 x4.  Unit q of a row is bytes [16q, 16q+16) and its
+// scale is d[q/2] (two units share one block scale), i.e. **no repack at all**.
+// Lane `me` takes units me, me+LPR, ... and U = ceil(2*nblk / LPR) of them:
+//
+//   K 2560: 160 units / 32 lanes = 5 units = 20 dots (v7: 24 with 3 blocks)
+//   LDS: 16-byte lanes cover all 32 banks in every group of 8 -> conflict-free
+//   DRAM: 32 consecutive lanes read 512 contiguous bytes per instruction
+//
+// Register tile: 4*U ints of weights = 20 at K=2560, against v7's 24.
+template <int BATCH, int LPR, int U>
+__global__ void __launch_bounds__(256, 2)
+k_gemv_q8s_batch_v9(const int8_t * __restrict__ Wq, const __half * __restrict__ Wd,
+                    const int8_t * __restrict__ Aq, const __half * __restrict__ Ad,
+                    float * __restrict__ out, int M, int nblk) {
+    constexpr int RW = WAVE / LPR;                 // rows per wave
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+
+    extern __shared__ int8_t smem[];
+    int8_t * s_a = smem;                                        // BATCH*nblk*32
+    float * s_d = reinterpret_cast<float *>(smem + (size_t)BATCH * nblk * 32);
+
+    const int me = lane % LPR;                     // my unit within the row
+    const int grp = lane / LPR;                    // my row within the wave
+    const int nun = 2 * nblk;                      // 16-byte units in a row
+    int uoff[U];                                   // byte offset of my u-th unit
+    int usc[U];                                    // its block index (scale slot)
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int q = me + u * LPR;
+        uoff[u] = q * 16;
+        usc[u] = q >> 1;
+    }
+
+    // stage from one row group only (see v7: RW copies of the same 20 KB otherwise)
+    if (grp == 0) {
+        const int8_t * aq = Aq;
+        const __half * ad = Ad;
+        int8_t * sa = s_a;
+        float * sd = s_d;
+#pragma unroll
+        for (int t = 0; t < BATCH; ++t) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (usc[u] >= nblk) continue;
+                if ((me + u * LPR) & 1) continue;   // one unit per block per pair of lanes
+                const int4 * ap = reinterpret_cast<const int4 *>(aq + uoff[u]);
+                int4 * dp = reinterpret_cast<int4 *>(sa + uoff[u]);
+                dp[0] = ap[0];
+                dp[1] = ap[1];
+            }
+            // scales: every block, by the lanes whose unit is its first half
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int q = me + u * LPR;
+                if (q < nun && (q & 1) == 0) sd[q >> 1] = __half2float(ad[q >> 1]);
+            }
+            aq += nblk * 32;
+            ad += nblk;
+            sa += nblk * 32;
+            sd += nblk;
+        }
+    }
+    __syncthreads();
+
+    const size_t row_step = (size_t)nblk * 32;
+    const int step_rows = stride * RW;
+    for (int r0 = (blockIdx.x * nwave + wave) * RW; r0 < M; r0 += step_rows) {
+        const int row = r0 + grp;
+        const bool store = row < M;                // wave-uniform loop, per-lane store
+        const int rowc = store ? row : M - 1;
+        const int8_t * wq = Wq + (size_t)rowc * row_step;
+        const __half * wd = Wd + (size_t)rowc * nblk;
+
+        int w[U][4];
+        float ws[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            int4 w0 = make_int4(0, 0, 0, 0);
+            float sc = 0.f;
+            if (me + u * LPR < nun) {
+                w0 = *reinterpret_cast<const int4 *>(wq + uoff[u]);
+                sc = __half2float(wd[usc[u]]);
+            }
+            w[u][0] = w0.x; w[u][1] = w0.y; w[u][2] = w0.z; w[u][3] = w0.w;
+            ws[u] = sc;
+        }
+
+        const int8_t * sa = s_a;
+        const float * sd = s_d;
+        float acc[BATCH];
+#pragma unroll
+        for (int t = 0; t < BATCH; ++t) {
+            float a_ = 0.f;
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (me + u * LPR >= nun) continue;     // predicated, not a wave exit
+                const int4 a0 = *reinterpret_cast<const int4 *>(sa + uoff[u]);
+                const int a[4] = {a0.x, a0.y, a0.z, a0.w};
+                a_ += ws[u] * sd[usc[u]] * (float)dot4_ilp2(w[u], a);
+            }
+            acc[t] = a_;
+            sa += nblk * 32;
+            sd += nblk;
+        }
+
+        // log2(LPR) rounds, one round of BATCH exchanges per step
+#pragma unroll
+        for (int off_ = LPR / 2; off_ > 0; off_ >>= 1) {
+            float r_[BATCH];
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) r_[t] = xor_bcast(acc[t], off_);
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) acc[t] += r_[t];
+        }
+        if ((me == 0) && store) {
+            float * o = out + row;
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) { *o = acc[t]; o += M; }
+        }
+    }
+}
+
+
+
+// v9 launcher: units per lane U = ceil(2*nblk / LPR) <= 5 (a 20-int weight tile).
+// Shapes that need more fall back to v7.
+inline bool launch_gemv_soa_batch_v9(const void * Wq, const void * Wd, const void * Aq, const void * Ad,
+                                     float * out, int M, int nblk, int batch, hipStream_t s,
+                                     int blocks_cap = 60 * 2, int lpr_force = 0) {
+    if (!gemv_soa_ok(nblk)) return false;
+    const int lpr = lpr_force ? lpr_force : row_split(nblk);
+    const int nun = 2 * nblk;
+    const int u = (nun + lpr - 1) / lpr;
+    if (u > 5) return false;                       // no instantiation: caller uses v7
+    const int rw = WAVE / lpr;
+    const size_t lds = (size_t)batch * nblk * 32 + (size_t)batch * nblk * sizeof(float);
+    int bx = (M + rw - 1) / rw;
+    if (bx > blocks_cap) bx = blocks_cap;
+    if (bx < 1) bx = 1;
+#define V9(B, L, U) k_gemv_q8s_batch_v9<B, L, U><<<bx, 256, lds, s>>>( \
+        (const int8_t *)Wq, (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk)
+#define V9_U(B, L) do { \
+        switch (u) { \
+            case 1: V9(B, L, 1); break; \
+            case 2: V9(B, L, 2); break; \
+            case 3: V9(B, L, 3); break; \
+            case 4: V9(B, L, 4); break; \
+            default: V9(B, L, 5); break; \
+        } } while (0)
+#define V9_L(B) do { \
+        switch (lpr) { \
+            case 4: V9_U(B, 4); break; \
+            case 8: V9_U(B, 8); break; \
+            case 16: V9_U(B, 16); break; \
+            default: V9_U(B, 32); break; \
+        } } while (0)
+    switch (batch) {
+        case 2: V9_L(2); break;
+        case 4: V9_L(4); break;
+        case 8: V9_L(8); break;
+        default: fprintf(stderr, "gemv_soa_batch_v9: batch %d not instantiated (2, 4, 8)\n", batch); abort();
+    }
+#undef V9_L
+#undef V9_U
+#undef V9
+    return true;
+}
+

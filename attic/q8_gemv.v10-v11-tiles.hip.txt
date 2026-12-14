@@ -1,0 +1,401 @@
+// llmgine attic: k_gemv_q8s_batch_v10 / v11, measured counter-examples (R9).
+//
+// R8 left the LDS activation reads priced at 19 us of a 62 us kernel, which the
+// instruction count says is *latency* (~43 cycles per int4 read against a
+// bandwidth cost of 8).  Two ways to attack that, both refuted:
+//
+// v10, hoist the reads out of the dot loop: read all of a token's blocks, then do
+// all of its dots, so the read-to-use distance is 24 V_DOT4 instead of ~0.
+//   - written the obvious way (int a[BPL][8] inside the fully unrolled token
+//     loop) it keeps all BATCH copies alive: 128 VGPRs + **544 B private
+//     segment**, and 6x slower -- 6144x2560 b8 58 -> 369 us.  The R5 trap, third
+//     visit.
+//   - written as explicit token pairs (live range 2 tokens) it still spills 596 B
+//     at batch 8 / BPL 3 and is 0.62x at best with __launch_bounds__(256, 1),
+//     which buys the registers but halves the waves per CU:
+//       6144x2560 b8: v7 58 us, v10 (2 blk/CU, spills) 369, v10 (1 blk/CU) 94
+//       6144x2560 b4: v7 34 us, v10 (2 blk/CU) 108, v10 (1 blk/CU) 51
+//
+// v11, register-block two rows against one activation read (halves the LDS read
+// traffic instead of moving it): spills at every shape tried -- 288 B at batch 4 /
+// BPL 3, 756 B at batch 8 / BPL 3, 944 B for a 4-row tile -- and measures
+// 6144x2560 b8 59 -> 426 us, b4 33 -> 156 us.
+//
+// Conclusion: at 2 blocks per CU the kernel has 128 VGPRs and v7 already spends
+// 62 on one row group's weights plus the accumulators; every attempt to hold one
+// more thing costs more than the latency it hides.  The register file is the wall,
+// and the code below is the evidence.
+// ---------------------------------------------------------------------------
+
+// ---- v10: hoist the activation reads out of the dot loop (R9)
+//
+// The R8 ablation priced the LDS activation reads at 19 us of a 62 us kernel, and
+// the instruction count says that is *latency*, not bandwidth: ~147k int4 reads
+// over 19 us is ~43 cycles each, against a bandwidth cost of 8 cycles (one 1 KB
+// wave read = 128 B/cycle x 8).  The source explains it -- the b-loop reads one
+// block and immediately spends it in dots, so each read's latency is only partly
+// covered by the dots that follow it, and the next read is issued after them.
+//
+// So issue all of a token's reads first, then do all of its dots.  BPL int4 pairs
+// live at once (24 ints at K=2560) on top of the 24 ints of weights, which is the
+// same register budget the whole kernel has been spending on one thing or another.
+// Nothing else changes: same blocks, same reduction, same staging, so a difference
+// here is the read-to-use distance and nothing else.
+// MB is the blocks-per-CU promise: 2 is what v7 needs (128 VGPRs), 1 frees the
+// whole register file (256 VGPRs) and halves the waves per CU.  R8 measured that
+// occupancy is *not* the limiter, so 1 is worth trying -- it is the only way this
+// kernel can afford to hold two tokens of activations.
+template <int BATCH, int LPR, int BPL, int MB = 2>
+__global__ void __launch_bounds__(256, MB)
+k_gemv_q8s_batch_v10(const int8_t * __restrict__ Wq, const __half * __restrict__ Wd,
+                     const int8_t * __restrict__ Aq, const __half * __restrict__ Ad,
+                     float * __restrict__ out, int M, int nblk) {
+    constexpr int RW = WAVE / LPR;                 // rows per wave
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+
+    extern __shared__ int8_t smem[];
+    int8_t * s_a = smem;                                        // BATCH*nblk*32
+    float * s_d = reinterpret_cast<float *>(smem + (size_t)BATCH * nblk * 32);
+
+    const int me = lane % LPR;                     // my block within the row
+    const int grp = lane / LPR;                    // my row within the wave
+    int boff[BPL];
+#pragma unroll
+    for (int b = 0; b < BPL; ++b) boff[b] = (me + b * LPR) * 32;
+
+    if (wave == 0 && grp == 0) {
+        const int8_t * aq = Aq;
+        const __half * ad = Ad;
+        int8_t * sa = s_a;
+        float * sd = s_d;
+#pragma unroll
+        for (int t = 0; t < BATCH; ++t) {
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                const int blk = me + b * LPR;
+                if (blk >= nblk) continue;
+                const int4 * ap = reinterpret_cast<const int4 *>(aq + blk * 32);
+                int4 * dp = reinterpret_cast<int4 *>(sa + blk * 32);
+                dp[0] = ap[0];
+                dp[1] = ap[1];
+                sd[blk] = __half2float(ad[blk]);
+            }
+            aq += nblk * 32;
+            ad += nblk;
+            sa += nblk * 32;
+            sd += nblk;
+        }
+    }
+    __syncthreads();
+
+    const size_t row_step = (size_t)nblk * 32;
+    const int step_rows = stride * RW;
+    for (int r0 = (blockIdx.x * nwave + wave) * RW; r0 < M; r0 += step_rows) {
+        const int row = r0 + grp;
+        const bool store = row < M;                // wave-uniform loop, per-lane store
+        const int rowc = store ? row : M - 1;
+        const int8_t * wq = Wq + (size_t)rowc * row_step;
+        const __half * wd = Wd + (size_t)rowc * nblk;
+
+        int w[BPL][8];
+        float ws[BPL];
+#pragma unroll
+        for (int b = 0; b < BPL; ++b) {
+            int4 w0 = make_int4(0, 0, 0, 0), w1 = w0;
+            float sc = 0.f;
+            if (me + b * LPR < nblk) {
+                const int4 * wp = reinterpret_cast<const int4 *>(wq + boff[b]);
+                w0 = wp[0];
+                w1 = wp[1];
+                sc = __half2float(wd[me + b * LPR]);
+            }
+            w[b][0] = w0.x; w[b][1] = w0.y; w[b][2] = w0.z; w[b][3] = w0.w;
+            w[b][4] = w1.x; w[b][5] = w1.y; w[b][6] = w1.z; w[b][7] = w1.w;
+            ws[b] = sc;
+        }
+
+        const int8_t * sa = s_a;
+        const float * sd = s_d;
+        float acc[BATCH];
+        // Two tokens at a time, and for each pair: issue both tokens' reads, then
+        // both tokens' dots.  The read-to-use distance is one token's dots (24
+        // V_DOT4) instead of zero, and the live range is 2 x BPL x 8 ints = 48 at
+        // K=2560 -- which is what makes this fit in registers.  Writing it as
+        // `int a[BPL][8]` inside a *fully unrolled* token loop instead keeps all
+        // BATCH copies alive and spills 544 B (6x slower; the R5 trap again).
+#pragma unroll
+        for (int t = 0; t < BATCH; t += 2) {
+            int a0[BPL][8], a1[BPL][8];
+            float s0[BPL], s1[BPL];
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                int4 p0 = make_int4(0, 0, 0, 0), p1 = p0, q0 = p0, q1 = p0;
+                if (me + b * LPR < nblk) {
+                    const int4 * ap = reinterpret_cast<const int4 *>(sa + boff[b]);
+                    p0 = ap[0];
+                    p1 = ap[1];
+                    const int4 * bp = reinterpret_cast<const int4 *>(sa + nblk * 32 + boff[b]);
+                    q0 = bp[0];
+                    q1 = bp[1];
+                    s0[b] = sd[me + b * LPR];
+                    s1[b] = sd[nblk + me + b * LPR];
+                } else {
+                    s0[b] = 0.f;
+                    s1[b] = 0.f;
+                }
+                a0[b][0] = p0.x; a0[b][1] = p0.y; a0[b][2] = p0.z; a0[b][3] = p0.w;
+                a0[b][4] = p1.x; a0[b][5] = p1.y; a0[b][6] = p1.z; a0[b][7] = p1.w;
+                a1[b][0] = q0.x; a1[b][1] = q0.y; a1[b][2] = q0.z; a1[b][3] = q0.w;
+                a1[b][4] = q1.x; a1[b][5] = q1.y; a1[b][6] = q1.z; a1[b][7] = q1.w;
+            }
+            float e0 = 0.f, e1 = 0.f;
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                e0 += ws[b] * s0[b] * (float)dot8_ilp4(w[b], a0[b]);
+                e1 += ws[b] * s1[b] * (float)dot8_ilp4(w[b], a1[b]);
+            }
+            acc[t] = e0;
+            acc[t + 1] = e1;
+            sa += 2 * nblk * 32;
+            sd += 2 * nblk;
+        }
+
+        // log2(LPR) rounds, one round of BATCH exchanges per step
+#pragma unroll
+        for (int off_ = LPR / 2; off_ > 0; off_ >>= 1) {
+            float r_[BATCH];
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) r_[t] = xor_bcast(acc[t], off_);
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) acc[t] += r_[t];
+        }
+        if ((me == 0) && store) {
+            float * o = out + row;
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) { *o = acc[t]; o += M; }
+        }
+    }
+}
+
+
+// ---- v11: register-block two rows against one activation read (R9)
+//
+// Every experiment from R8 to v10 tried to *move* the 19 us of LDS activation
+// reads (prefetch them, shorten them, buy registers for them) and every one lost.
+// This one makes them smaller instead: a lane holds ROWS rows of weights and
+// reads the activation block once, then does ROWS x the dots on it.  The LDS read
+// traffic per (row, token) drops by ROWS, the dots and the reduction are
+// unchanged, and the price is ROWS x BPL x 8 more ints of weights in registers.
+//
+// It is the classic GEMM register tile, and the reason it is worth one try rather
+// than none: it is the only change left that removes work instead of moving it.
+template <int BATCH, int LPR, int BPL, int ROWS>
+__global__ void __launch_bounds__(256, 2)
+k_gemv_q8s_batch_v11(const int8_t * __restrict__ Wq, const __half * __restrict__ Wd,
+                     const int8_t * __restrict__ Aq, const __half * __restrict__ Ad,
+                     float * __restrict__ out, int M, int nblk) {
+    constexpr int RW = WAVE / LPR;                 // row groups per wave
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+
+    extern __shared__ int8_t smem[];
+    int8_t * s_a = smem;
+    float * s_d = reinterpret_cast<float *>(smem + (size_t)BATCH * nblk * 32);
+
+    const int me = lane % LPR;
+    const int grp = lane / LPR;
+    int boff[BPL];
+#pragma unroll
+    for (int b = 0; b < BPL; ++b) boff[b] = (me + b * LPR) * 32;
+
+    if (wave == 0 && grp == 0) {
+        const int8_t * aq = Aq;
+        const __half * ad = Ad;
+        int8_t * sa = s_a;
+        float * sd = s_d;
+#pragma unroll
+        for (int t = 0; t < BATCH; ++t) {
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                const int blk = me + b * LPR;
+                if (blk >= nblk) continue;
+                const int4 * ap = reinterpret_cast<const int4 *>(aq + blk * 32);
+                int4 * dp = reinterpret_cast<int4 *>(sa + blk * 32);
+                dp[0] = ap[0];
+                dp[1] = ap[1];
+                sd[blk] = __half2float(ad[blk]);
+            }
+            aq += nblk * 32;
+            ad += nblk;
+            sa += nblk * 32;
+            sd += nblk;
+        }
+    }
+    __syncthreads();
+
+    const size_t row_step = (size_t)nblk * 32;
+    // ROWS rows per group, RW groups per wave
+    const int step_rows = stride * RW * ROWS;
+    for (int r0 = (blockIdx.x * nwave + wave) * RW * ROWS; r0 < M; r0 += step_rows) {
+        const int row0 = r0 + grp * ROWS;           // this lane's first row
+
+        int w[ROWS][BPL][8];
+        float ws[ROWS][BPL];
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            const int row = row0 + q < M ? row0 + q : M - 1;
+            const int8_t * wq = Wq + (size_t)row * row_step;
+            const __half * wd = Wd + (size_t)row * nblk;
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                int4 w0 = make_int4(0, 0, 0, 0), w1 = w0;
+                float sc = 0.f;
+                if (me + b * LPR < nblk) {
+                    const int4 * wp = reinterpret_cast<const int4 *>(wq + boff[b]);
+                    w0 = wp[0];
+                    w1 = wp[1];
+                    sc = __half2float(wd[me + b * LPR]);
+                }
+                w[q][b][0] = w0.x; w[q][b][1] = w0.y; w[q][b][2] = w0.z; w[q][b][3] = w0.w;
+                w[q][b][4] = w1.x; w[q][b][5] = w1.y; w[q][b][6] = w1.z; w[q][b][7] = w1.w;
+                ws[q][b] = sc;
+            }
+        }
+
+        const int8_t * sa = s_a;
+        const float * sd = s_d;
+        float acc[ROWS][BATCH];
+#pragma unroll
+        for (int t = 0; t < BATCH; ++t) {
+            // one activation read for ROWS rows
+            int a[BPL][8];
+            float as[BPL];
+#pragma unroll
+            for (int b = 0; b < BPL; ++b) {
+                int4 a0 = make_int4(0, 0, 0, 0), a1 = a0;
+                if (me + b * LPR < nblk) {
+                    const int4 * ap = reinterpret_cast<const int4 *>(sa + boff[b]);
+                    a0 = ap[0];
+                    a1 = ap[1];
+                    as[b] = sd[me + b * LPR];
+                } else {
+                    as[b] = 0.f;
+                }
+                a[b][0] = a0.x; a[b][1] = a0.y; a[b][2] = a0.z; a[b][3] = a0.w;
+                a[b][4] = a1.x; a[b][5] = a1.y; a[b][6] = a1.z; a[b][7] = a1.w;
+            }
+#pragma unroll
+            for (int q = 0; q < ROWS; ++q) {
+                float a_ = 0.f;
+#pragma unroll
+                for (int b = 0; b < BPL; ++b)
+                    a_ += ws[q][b] * as[b] * (float)dot8_ilp4(w[q][b], a[b]);
+                acc[q][t] = a_;
+            }
+            sa += nblk * 32;
+            sd += nblk;
+        }
+
+        // one reduction per row of the tile
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+#pragma unroll
+            for (int off_ = LPR / 2; off_ > 0; off_ >>= 1) {
+                float r_[BATCH];
+#pragma unroll
+                for (int t = 0; t < BATCH; ++t) r_[t] = xor_bcast(acc[q][t], off_);
+#pragma unroll
+                for (int t = 0; t < BATCH; ++t) acc[q][t] += r_[t];
+            }
+            const int row = row0 + q;
+            if ((me == 0) && row < M) {
+                float * o = out + row;
+#pragma unroll
+                for (int t = 0; t < BATCH; ++t) { *o = acc[q][t]; o += M; }
+            }
+        }
+    }
+}
+
+
+// v10 launcher: v7's shape of call, reads hoisted inside.
+inline void launch_gemv_soa_batch_v10(const void * Wq, const void * Wd, const void * Aq, const void * Ad,
+                                      float * out, int M, int nblk, int batch, hipStream_t s,
+                                      int blocks_cap = 60 * 2, int lpr_force = 0, int mb = 2) {
+    if (!gemv_soa_ok(nblk)) { fprintf(stderr, "gemv_soa_batch_v10: nblk %d outside 1..%d\n", nblk, 2 * WAVE); abort(); }
+    const int lpr = lpr_force ? lpr_force : row_split(nblk);
+    const int bpl = (nblk + lpr - 1) / lpr;
+    if (bpl > 5) { fprintf(stderr, "gemv_soa_batch_v10: nblk %d lpr %d needs bpl %d\n", nblk, lpr, bpl); abort(); }
+    const int rw = WAVE / lpr;
+    const size_t lds = (size_t)batch * nblk * 32 + (size_t)batch * nblk * sizeof(float);
+    int bx = (M + rw - 1) / rw;
+    if (bx > blocks_cap) bx = blocks_cap;
+    if (bx < 1) bx = 1;
+#define V10(B, L, P) do { \
+        switch (mb) { \
+            case 1: k_gemv_q8s_batch_v10<B, L, P, 1><<<bx, 256, lds, s>>>((const int8_t *)Wq, \
+                (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk); break; \
+            default: k_gemv_q8s_batch_v10<B, L, P, 2><<<bx, 256, lds, s>>>((const int8_t *)Wq, \
+                (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk); break; \
+        } } while (0)
+#define V10_P(B, L) do { \
+        switch (bpl) { \
+            case 1: V10(B, L, 1); break; \
+            case 2: V10(B, L, 2); break; \
+            case 3: V10(B, L, 3); break; \
+            case 4: V10(B, L, 4); break; \
+            default: V10(B, L, 5); break; \
+        } } while (0)
+#define V10_L(B) do { \
+        switch (lpr) { \
+            case 4: V10_P(B, 4); break; \
+            case 8: V10_P(B, 8); break; \
+            case 16: V10_P(B, 16); break; \
+            default: V10_P(B, 32); break; \
+        } } while (0)
+    switch (batch) {
+        case 4: V10_L(4); break;
+        case 8: V10_L(8); break;
+        default: fprintf(stderr, "gemv_soa_batch_v10: batch %d not instantiated (4, 8)\n", batch); abort();
+    }
+#undef V10_L
+#undef V10_P
+#undef V10
+}
+
+
+// v11 launcher (measurement only: the tile spills at 2 blocks/CU, see R9)
+inline void launch_gemv_soa_batch_v11(const void * Wq, const void * Wd, const void * Aq, const void * Ad,
+                                      float * out, int M, int nblk, int batch, hipStream_t s,
+                                      int blocks_cap = 60 * 2, int rows_tile = 2) {
+    if (!gemv_soa_ok(nblk)) { fprintf(stderr, "gemv_soa_batch_v11: nblk %d outside 1..%d\n", nblk, 2 * WAVE); abort(); }
+    const int lpr = row_split(nblk);
+    const int bpl = (nblk + lpr - 1) / lpr;
+    if (bpl > 3) { fprintf(stderr, "gemv_soa_batch_v11: nblk %d bpl %d not instantiated\n", nblk, bpl); abort(); }
+    const int rw = WAVE / lpr;
+    const size_t lds = (size_t)batch * nblk * 32 + (size_t)batch * nblk * sizeof(float);
+    int bx = (M + rw * rows_tile - 1) / (rw * rows_tile);
+    if (bx > blocks_cap) bx = blocks_cap;
+    if (bx < 1) bx = 1;
+#define V11(B, L, P, R) k_gemv_q8s_batch_v11<B, L, P, R><<<bx, 256, lds, s>>>( \
+        (const int8_t *)Wq, (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk)
+#define V11_P(B, L, R) do { \
+        switch (bpl) { \
+            case 1: V11(B, L, 1, R); break; \
+            case 2: V11(B, L, 2, R); break; \
+            default: V11(B, L, 3, R); break; \
+        } } while (0)
+    switch (batch * 10 + rows_tile) {
+        case 42: V11_P(4, 32, 2); break;
+        case 82: V11_P(8, 32, 2); break;
+        default: fprintf(stderr, "gemv_soa_batch_v11: batch %d rows %d not instantiated\n", batch, rows_tile); abort();
+    }
+#undef V11_P
+#undef V11
+}
+

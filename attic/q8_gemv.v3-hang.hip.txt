@@ -1,0 +1,237 @@
+// gfx906 int8-dot GEMV.  v3: activation held in registers, four rows in flight
+// per wave.
+//
+// Why registers: every shape in both models has K <= 2560, i.e. ngrp <= 20 Q8
+// groups, so one wave of 64 lanes maps lane -> group with no stride loop.  The
+// quantised activation for the batch then lives in registers for the whole
+// kernel (16 dwords + 4 scales per token) and never touches LDS.  v2 staged it
+// in shared memory and hit 4-way bank conflicts because consecutive groups sit
+// 136 bytes apart (gcd(34,32)=2); the fixes were padding the stride or this.
+//
+// Four rows in flight per wave: one 2.7 KB read per row is not enough memory
+// parallelism to saturate HBM, and the accumulator dependency chain hides the
+// rest.
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include "llmgine/q8.hpp"
+
+namespace llmgine {
+
+inline constexpr int WAVE = 64;        // gfx906 is wave64
+inline constexpr int ROWS = 4;         // rows per wave, for memory parallelism
+
+// ---------------------------------------------------------------- stream read
+__global__ void k_stream_read(const int4 * __restrict__ p, size_t n4, int * sink) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    int4 acc = make_int4(0, 0, 0, 0);
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        int4 v = p[i];
+        acc.x ^= v.x; acc.y ^= v.y; acc.z ^= v.z; acc.w ^= v.w;
+    }
+    if (acc.x == 0x7fffffff) *sink = acc.y ^ acc.z ^ acc.w;   // never taken
+}
+
+// -------------------------------------------------------------- q8 x q8 gemv
+// BATCH tokens, one group per lane.  Requires ngrp <= WAVE (ngrp = K/128).
+template <int BATCH>
+__global__ void k_gemv_q8_reg(const q8_block_x4 * __restrict__ W,
+                              const q8_block_x4 * __restrict__ A,
+                              float * __restrict__ out, int M, int ngrp) {
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+
+    // ---- activation for this lane's group, held in registers for the kernel
+    if (lane >= ngrp) return;
+    int aq[BATCH][16];
+    float ad[BATCH][4];
+#pragma unroll
+    for (int t = 0; t < BATCH; ++t) {
+        const q8_block_x4 a = A[(size_t)t * ngrp + lane];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            ad[t][k] = __half2float(a.d[k]);
+            const int * p = reinterpret_cast<const int *>(&a.qs[k][0]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) aq[t][k * 4 + j] = p[j];
+        }
+    }
+
+    for (int r0 = (blockIdx.x * nwave + wave) * ROWS; r0 < M; r0 += stride * ROWS) {
+        float acc[ROWS][BATCH];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) acc[r][t] = 0.f;
+
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = r0 + r;
+            if (row >= M) break;
+            const q8_block_x4 w = W[(size_t)row * ngrp + lane];      // 136 B, HBM
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) {
+                float part = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int * wq = reinterpret_cast<const int *>(&w.qs[k][0]);
+                    int isum = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        isum = __builtin_amdgcn_sdot4(wq[j], aq[t][k * 4 + j], isum, false);
+                    part += __half2float(w.d[k]) * ad[t][k] * (float)isum;
+                }
+                acc[r][t] += part;
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) {
+                float v = acc[r][t];
+                for (int off = WAVE / 2; off > 0; off >>= 1)
+                    v += __shfl_xor_sync(0xffffffffffffffffULL, v, off, WAVE);
+                if (lane == 0 && r0 + r < M) out[(size_t)t * M + r0 + r] = v;
+            }
+        }
+    }
+}
+
+// --------------------------------------------------- q8 weights, fp16 math
+// Same bytes, same register-resident activation, no V_DOT4: isolates the value
+// of the int8 dot instruction itself from the value of halving the bytes.
+template <int BATCH>
+__global__ void k_gemv_q8_f16acc(const q8_block_x4 * __restrict__ W,
+                                 const q8_block_x4 * __restrict__ A,
+                                 float * __restrict__ out, int M, int ngrp) {
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+    if (lane >= ngrp) return;
+
+    signed char aq[BATCH][128];
+    float ad[BATCH][4];
+#pragma unroll
+    for (int t = 0; t < BATCH; ++t) {
+        const q8_block_x4 a = A[(size_t)t * ngrp + lane];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            ad[t][k] = __half2float(a.d[k]);
+#pragma unroll
+            for (int j = 0; j < 32; ++j) aq[t][k * 32 + j] = a.qs[k][j];
+        }
+    }
+
+    for (int r0 = (blockIdx.x * nwave + wave) * ROWS; r0 < M; r0 += stride * ROWS) {
+        float acc[ROWS][BATCH];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) acc[r][t] = 0.f;
+
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = r0 + r;
+            if (row >= M) break;
+            const q8_block_x4 w = W[(size_t)row * ngrp + lane];
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) {
+                float part = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float sub = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) sub += (float)w.qs[k][j] * (float)aq[t][k * 32 + j];
+                    part += __half2float(w.d[k]) * ad[t][k] * sub;
+                }
+                acc[r][t] += part;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+            for (int t = 0; t < BATCH; ++t) {
+                float v = acc[r][t];
+                for (int off = WAVE / 2; off > 0; off >>= 1)
+                    v += __shfl_xor_sync(0xffffffffffffffffULL, v, off, WAVE);
+                if (lane == 0 && r0 + r < M) out[(size_t)t * M + r0 + r] = v;
+            }
+    }
+}
+
+// ----------------------------------------------------------------- fp16 gemv
+// The plain-engine arm, vectorised the way a real fp16 kernel is: 16-byte loads
+// (8 halfs) per lane, four independent accumulators.
+__global__ void k_gemv_f16(const __half * __restrict__ W, const __half * __restrict__ A,
+                           float * __restrict__ out, int M, int K) {
+    const int lane = threadIdx.x % WAVE;
+    const int wave = threadIdx.x / WAVE;
+    const int nwave = blockDim.x / WAVE;
+    const int stride = gridDim.x * nwave;
+    const int nvec = K / 8;                                   // 16-byte pieces
+    if (lane >= nvec) return;
+
+    const uint4 av = reinterpret_cast<const uint4 *>(A)[lane];
+    const __half2 * ah = reinterpret_cast<const __half2 *>(&av);
+
+    for (int r0 = (blockIdx.x * nwave + wave) * ROWS; r0 < M; r0 += stride * ROWS) {
+        float acc[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) acc[r] = 0.f;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = r0 + r;
+            if (row >= M) break;
+            const uint4 wv = reinterpret_cast<const uint4 *>(W + (size_t)row * K)[lane];
+            const __half2 * wh = reinterpret_cast<const __half2 *>(&wv);
+            float s = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fw = __half22float2(wh[j]);
+                float2 fa = __half22float2(ah[j]);
+                s += fw.x * fa.x + fw.y * fa.y;
+            }
+            acc[r] += s;
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            float v = acc[r];
+            for (int off = WAVE / 2; off > 0; off >>= 1)
+                v += __shfl_xor_sync(0xffffffffffffffffULL, v, off, WAVE);
+            if (lane == 0 && r0 + r < M) out[r0 + r] = v;
+        }
+    }
+}
+
+// ------------------------------------------------------------ launcher helpers
+inline void launch_stream_read(const void * p, size_t bytes, int * sink, int blocks, hipStream_t s) {
+    k_stream_read<<<blocks, 256, 0, s>>>((const int4 *)p, bytes / 16, sink);
+}
+
+// 60 blocks, 4 waves each: one block per CU, 240 waves in flight.
+inline int gemv_blocks(int M) {
+    const int need = (M + ROWS - 1) / ROWS;      // row groups
+    return need < 60 ? (need < 1 ? 1 : need) : 60;
+}
+
+template <int BATCH>
+inline void launch_gemv_q8(const void * W, const void * A, float * out, int M, int ngrp, hipStream_t s) {
+    k_gemv_q8_reg<BATCH><<<gemv_blocks(M), 256, 0, s>>>(
+        (const q8_block_x4 *)W, (const q8_block_x4 *)A, out, M, ngrp);
+}
+
+template <int BATCH>
+inline void launch_gemv_q8_f16acc(const void * W, const void * A, float * out, int M, int ngrp, hipStream_t s) {
+    k_gemv_q8_f16acc<BATCH><<<gemv_blocks(M), 256, 0, s>>>(
+        (const q8_block_x4 *)W, (const q8_block_x4 *)A, out, M, ngrp);
+}
+
+inline void launch_gemv_f16(const void * W, const void * A, float * out, int M, int K, hipStream_t s) {
+    k_gemv_f16<<<gemv_blocks(M), 256, 0, s>>>((const __half *)W, (const __half *)A, out, M, K);
+}
+
+} // namespace llmgine

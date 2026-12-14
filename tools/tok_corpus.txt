@@ -1,0 +1,94 @@
+# Tokenizer corpus for tools/tok_diff.py.  Prompts are separated by a line of exactly `-----`.
+# Comment-only prompts are skipped, so each case can say what it is testing.
+#
+# The cases are chosen to hit one pre-tokenizer branch each: ASCII prose, code with punctuation
+# runs, numbers (single digits, per the `\p{N}` branch), contractions (the `'s|'t|'re` branch),
+# whitespace runs and trailing spaces (`\s+(?!\S)`), newline runs, CJK, combining marks, emoji, and
+# the chat template's special tokens.
+----- 
+# plain prose
+The quick brown fox jumps over the lazy dog.
+----- 
+# code: punctuation runs, indentation, digits
+def f(x):\n    return x ** 2 + 1  # comment\n\nprint(f(3.5))
+----- 
+# numbers are one token each under the qwen35 regex
+1234567890 and 3.14159 and 0x1F and 1e-9
+----- 
+# contractions, both cases
+I can't do it, she'll try, we're done, they've gone, you'd better, it's fine. IT'S FINE. I'LL DO IT.
+----- 
+# trailing spaces and runs of spaces (the `\s+(?!\S)` branch)
+a    b     c   \n   indented\n
+----- 
+# newline runs and blank lines
+line one\n\n\nline two\r\n\r\nline three\n
+----- 
+# CJK, mixed with ascii
+你好，世界！这是一个测试。 日本語のテスト、そしてEnglishも。
+----- 
+# combining marks (the \p{M} in qwen35's letter branch)
+e\u0301cole, nai\u0308ve, a\u0300 la carte
+----- 
+# emoji and symbols
+Great work 🎉🚀 — let's ship it! (100% done) [x] {y} <tag> @user #hashtag $100
+----- 
+# special tokens as literal text
+<|im_start|>user\nHello!<|im_end|>
+----- 
+# empty-ish and single characters
+x
+----- 
+# long word, forcing deep merges
+antidisestablishmentarianism pseudopseudohypoparathyroidism
+----- 
+# underscores and snake_case (not letters, so they split)
+some_function_name_here and ANOTHER_ONE
+----- 
+# quotes and apostrophes in odd places
+''quoted'' and `backtick` and "double" and '''triple'''
+----- 
+# a JSON blob
+{"model": "qwen4exp", "tokens": 248320, "layers": 48, "ok": true}
+----- 
+# markdown
+# Heading\n\n- item **bold** and *italic*\n- `code`\n\n```python\nx = 1\n```\n
+----- 
+# tabs and mixed whitespace
+\t\ttabbed\t\tvalues\there\t
+----- 
+# trailing spaces at the very end of the text (the `\s+(?!\S)` lookahead has nowhere to look)
+ends with spaces   
+----- 
+# number-letter adjacency, letters then digits then letters
+abc123def 42abc abc42 v1.2.3-beta
+----- 
+# leading single space before each kind of token
+ word 123 ,punct "quote
+----- 
+# non-ascii punctuation and symbols
+«guillemets» …dash—and – en; ¿inverted? ¡yes! §sign¶ •bullet
+----- 
+# Greek and Cyrillic letters, with accents
+Ελληνικά και Кириллица, άλφα βήτα
+----- 
+# Devanagari with combining marks
+नमस्ते दुनिया, हिन्दी
+----- 
+# zero-width joiner sequences and variation selectors
+👨‍👩‍👧‍👦 family, ❤️ heart, 1️⃣ keycap
+----- 
+# long whitespace runs mid-text and at the end of a line
+a          b\n   \n                                                                      c
+----- 
+# base64-looking blob (long punctuation-free runs)
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+----- 
+# CRLF line endings
+one\r\ntwo\r\nthree\r\n
+----- 
+# nothing but punctuation and digits
+!!!???...===+++---***###,,,;;;:::000111222
+----- 
+# a rule of dashes (one long punctuation run)
+----------------------------------------------------------------
