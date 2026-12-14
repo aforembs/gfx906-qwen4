@@ -19,11 +19,11 @@
 // is the "two implementations" half of R32's rule.
 #pragma once
 
-#include "llmgine/gguf.hpp"
-#include "llmgine/q8.hpp"
-#include "llmgine/iq1s_grid.h"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/q8.hpp"
+#include "gfx906-qwen4/iq1s_grid.h"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct iq1m_block {            // 56 bytes, 256 values -- ggml's block_iq1_m
     uint8_t qs[32];
@@ -379,4 +379,4 @@ inline void launch_gemv_moe_group_iq1m(const void * W, const void * Aq, const vo
     if (e != hipSuccess) printf("  iq1m group failed: %s (nblk %d)\n", hipGetErrorString(e), nblk);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

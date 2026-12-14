@@ -16,12 +16,12 @@
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 // One wave (64 lanes) walks a row tile; each arm reads ROWS rows worth of K per
 // wave iteration and accumulates into an int so the loads cannot be removed.

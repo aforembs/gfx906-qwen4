@@ -38,9 +38,9 @@
 // 128x128 fp32 state being 64 kB per head); the 4096-wide projections are the dense GEMV's job.
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct gdn_shape {
     int n_v_heads;      // 32   ssm.time_step_rank (value heads)
@@ -738,4 +738,4 @@ inline void launch_gdn_step_layer(const gdn_shape & G, const float * conv_state,
     launch_gdn_norm_gate(out, x_qkvz + G.z_offset(), norm_w, z_out, G.n_v_heads, s);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

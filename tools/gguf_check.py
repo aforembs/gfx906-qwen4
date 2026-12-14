@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference reading of a GGUF file, for cross-checking include/llmgine/gguf.hpp (R19).
+"""Reference reading of a GGUF file, for cross-checking include/gfx906-qwen4/gguf.hpp (R19).
 
 Uses gguf-py from the local llama.cpp checkout -- the implementation that parses these files
 in production -- and prints the same facts in the same order as bench/r10_gguf.hip, so the two

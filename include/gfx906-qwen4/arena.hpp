@@ -19,7 +19,7 @@
 #include <vector>
 #include <tuple>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct arena_stats {
     uint64_t hits = 0, misses = 0, evictions = 0, fetches = 0;
@@ -171,4 +171,4 @@ private:
     arena_stats st_;
 };
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

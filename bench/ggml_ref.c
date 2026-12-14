@@ -1,6 +1,6 @@
 // The other implementation: llama.cpp's own dequantize_row_* on the same bytes.
 //
-// R32's rule is "two implementations, or none" -- every decoder in include/llmgine/loader.hpp has
+// R32's rule is "two implementations, or none" -- every decoder in include/gfx906-qwen4/loader.hpp has
 // to be diffed against the production one on real file bytes, because a decoder's own error test
 // (the kernel's 7.9e-08 in R32) cannot see a scale read as the wrong type.  R32 did that by hand
 // for Q6_K; this file makes it a harness.
@@ -8,7 +8,7 @@
 // The vendored tree is compiled as-is into build/ggml_quants.o and linked with the bench; this
 // shim exists so the bench needs no ggml headers and only one symbol:
 //
-//   llmgine_ref_dequant(type, src, out, K) -> 1 if llama.cpp has a decoder for `type`
+//   gfx906_qwen4_ref_dequant(type, src, out, K) -> 1 if llama.cpp has a decoder for `type`
 //
 // ggml-quants.c also references three ggml.c utilities and ggml_abort (all inside quantisers the
 // benches never call), so those are stubbed at the bottom.  Build: see the LLAMACPP block in the
@@ -26,9 +26,9 @@
 #include "ggml.h"
 #include "ggml-quants.h"
 
-int llmgine_ref_dequant(uint32_t type, const void * src, float * out, long long K);
+int gfx906_qwen4_ref_dequant(uint32_t type, const void * src, float * out, long long K);
 
-int llmgine_ref_dequant(uint32_t type, const void * src, float * out, long long K) {
+int gfx906_qwen4_ref_dequant(uint32_t type, const void * src, float * out, long long K) {
     switch (type) {
         case GGML_TYPE_Q8_0:   dequantize_row_q8_0((const block_q8_0 *)src, out, K);   return 1;
         case GGML_TYPE_Q4_K:   dequantize_row_q4_K((const block_q4_K *)src, out, K);   return 1;

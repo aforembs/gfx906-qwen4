@@ -1,4 +1,4 @@
-// llmgine attic: k_gemv_q8s_batch_v8, kept as a measured counter-example (R8).
+// gfx906-qwen4 attic: k_gemv_q8s_batch_v8, kept as a measured counter-example (R8).
 //
 // Idea: v7 loads a row group's weights and then depends on them for 8 tokens of
 // dots, so double-buffer the next row group's weights into a second register set

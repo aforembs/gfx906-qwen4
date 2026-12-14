@@ -16,10 +16,10 @@
 // 80 MB a token against the 2.45 GB the rest of the dense set reads.
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 // Include *after* kernels/q8_gemv.hip: WAVE and wave_sum live there.
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // One wave per row, sixteen-byte pieces: 2048 values is 128 float4s, i.e. two per lane.  `out` is fp32.
 __global__ void k_gemv_f32(const float * __restrict__ W, const float * __restrict__ A,
@@ -72,4 +72,4 @@ inline float dot_f32_ref(const float * w, const float * a, int K) {
     return (float)acc;
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

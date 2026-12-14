@@ -1,4 +1,4 @@
-// llmgine attic: k_gemv_q8s_batch_v10 / v11, measured counter-examples (R9).
+// gfx906-qwen4 attic: k_gemv_q8s_batch_v10 / v11, measured counter-examples (R9).
 //
 // R8 left the LDS activation reads priced at 19 us of a 62 us kernel, which the
 // instruction count says is *latency* (~43 cycles per int4 read against a

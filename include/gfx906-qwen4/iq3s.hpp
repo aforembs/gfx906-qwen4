@@ -27,9 +27,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct iq3s_block {            // 110 bytes, 256 values -- ggml's block_iq3_s
     __half  d;
@@ -365,7 +365,7 @@ void k_gemv_moe_union_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
 // reduction from five steps to three.
 constexpr int iq3s_lpr_for(int nblk) { return nblk <= 16 ? WAVE / 8 : nblk <= 96 ? WAVE / 2 : WAVE; }
 
-// `LLMGINE_NO_LPR8` in the runner restores the half-wave grouping for the shallow rows (the arm R85-R116
+// `GFX906_QWEN4_NO_LPR8` in the runner restores the half-wave grouping for the shallow rows (the arm R85-R116
 // shipped).  Both are in the KL band: 8 lanes is 1.257e-02 against the golden, 32 lanes is 8.997e-03, and
 // the eight-lane arm is ~4% faster (R117).
 inline bool iq3s_lpr8 = true;
@@ -590,4 +590,4 @@ inline void launch_gemv_moe_group_iq3s(const void * W, const void * Aq, const vo
     if (e != hipSuccess) printf("  iq3s group failed: %s (nblk %d)\n", hipGetErrorString(e), nblk);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

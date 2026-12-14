@@ -22,7 +22,7 @@ MODEL_DEFAULT = os.path.expanduser(
     "~/Sw/Strata-data/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
 REF_DEFAULT = os.path.expanduser("~/Sw/llama.cpp/build/bin/llama-tokenize")
 OURS_DEFAULT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "build", "llmgine-tokenize")
+                            "build", "gfx906-qwen4-tokenize")
 
 
 # The corpus writes controls as escapes so it stays readable and one-prompt-per-block: \n, \t, \r

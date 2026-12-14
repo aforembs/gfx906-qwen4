@@ -30,7 +30,7 @@ than the unsplit tile on every shape (qkvz 7.16/9.44/13.54 against 5.58 for 2/4/
 against 5.20), because the shapes that looked starved were not.  (c) **The dense win was T=32 with one row a
 lane group** (16 rows a CTA, 256 threads), not T and 32 rows as R123 swept them: qkvz 5.59 -> 4.63, ssm_out
 2.55 -> 1.96, wo 5.20 -> 4.02, hc_up 2.45 -> 1.86, sh_gate 1.78 -> 0.92, mixdown 5.46 -> 2.71, head unchanged;
-landed for depth 32 (`LLMGINE_TILE16` restores R125's arm), +4% at chunk 32 on top of (a).  **T=64 is refuted**
+landed for depth 32 (`GFX906_QWEN4_TILE16` restores R125's arm), +4% at chunk 32 on top of (a).  **T=64 is refuted**
 (10.02 against 4.63 on qkvz, 3.78 against 2.40 on ssm_out: registers plus 36 KB of LDS).  (d) **Expert
 grouping is now refuted on both arguments**: the grouped kernel that R124 asked for (`bench/r35_group`, one
 CTA per distinct expert, the weight block in registers across its assignments) reads 36% fewer bytes from
@@ -40,16 +40,16 @@ lever (8/16/32 equal, 64/128 worse): the step is the 16-token dependent chain, i
 **Prefill is now 304-308 tok/s at 4080 prompt tokens (chunk 32) and 297-298 at 235**, 3.0x behind llama.cpp's
 914-922 rather than 3.2x.  Verification: `--verify` KL unchanged at every arm, the union grid and the T=32 arm
 both bit-identical to their predecessors, chunked prefill bit-identical to the sequential run at chunks
-2/4/8/16/32 under `LLMGINE_EXACT_GEMV=1`, 545 rungs, smoke ok, decode 73.1/73.5.
+2/4/8/16/32 under `GFX906_QWEN4_EXACT_GEMV=1`, 545 rungs, smoke ok, decode 73.1/73.5.
 
 **Updated by R125 (2026-12-13):** the K-loop tile from `bench/r34_tile` is now an arm of the engine
 (`k_gemm_q8_tile` -- 32 rows a CTA, `acc[2][16]` in registers across the K walk, one 16-block K-slice of the
 activation in LDS, one reduction a (row, token)), taken when depth >= 16 and the shape has >= 1024 rows;
-`LLMGINE_NO_TILE` restores the walk.  **Chunk 16 275 -> 286-287, chunk 32 263 -> 280** at 4080 tokens
+`GFX906_QWEN4_NO_TILE` restores the walk.  **Chunk 16 275 -> 286-287, chunk 32 263 -> 280** at 4080 tokens
 (+11 and +17, four interleaved pairs each), i.e. **286-287 tok/s** -- 1.48x this session's start.  `--verify`
 unchanged at every depth (1.257e-02 / 1.143e-02 / 1.078e-02, argmax 198) but it never reaches depth 16, so
 the arm is held to the per-GEMV check in `r34_tile` (max |d| 3-5e-04) and to the LPR arm's own drift over a
-long prompt (0.331 against its 0.302); `LLMGINE_EXACT_GEMV=1` still turns it off and the chunked path is
+long prompt (0.331 against its 0.302); `GFX906_QWEN4_EXACT_GEMV=1` still turns it off and the chunked path is
 bit-identical at 16 and 32.
 
 **Updated by R124 (2026-12-13):** the byte argument for expert grouping (§3 item 3) is measured and gone.
@@ -61,7 +61,7 @@ of grouping is load/store-unit pressure, not bytes -- and that is `bench/r28_uni
 kernel's.  Order for the remainder (§7): the dense tile (+5-7%, `bench/r34_tile`), then fusing the per-token
 remainder (~154 launches a token, 0.5-0.9 ms at 3-7 us each), then grouping.
 
-**Updated by R122 (2026-12-13):** the dense half is now readable per *shape* (`LLMGINE_GEMV_LOG` +
+**Updated by R122 (2026-12-13):** the dense half is now readable per *shape* (`GFX906_QWEN4_GEMV_LOG` +
 `tools/gemv_join.py`), and it says something the plans assumed otherwise: at chunk 16 the dense half is
 1.42-1.50 ms a token, concentrated in two shapes -- the hyper-connection projections (260 x 8192, 3 blocks of
 240 at depth 4, 78 GB/s) and `hc_*_up` (8192 x 256, half a row's lanes idle) -- and **every launch is ~28 us
@@ -80,11 +80,11 @@ floor stands for that reason.
 loss in the dense half (1.54 -> 2.32 ms a token; the unions are unchanged at 1.0), and at launch granularity
 the same kernel costs 2-2.5x more per token at depth 16 than at 8: 36 KB of staged activation is one block a
 CU. So the fix is a *policy*, not a kernel -- past depth 8, `gemv_batch`/`gemv_multi` split into 8s even when
-the LDS would hold the deeper launch (`LLMGINE_NO_SPLIT16` restores it; bit-identical, a launch boundary does
+the LDS would hold the deeper launch (`GFX906_QWEN4_NO_SPLIT16` restores it; bit-identical, a launch boundary does
 not change a row's order). **265-272 tok/s at 4080 tokens** (chunk 16), 261-263 at chunk 32. Chunk 32 is
 within noise of 16 on its own -- what it is *for* is §3 item 3: `nassign` 256 reads 63% of a layer's experts
 once (393 -> 250 MB a token). Verification unchanged: KL 1.257e-02 single/batch, 9.574e-03 chunk 8/16/32,
-argmax 198; chunked prefill bit-identical at 16 and 32 under `LLMGINE_EXACT_GEMV=1` and split-vs-unsplit
+argmax 198; chunked prefill bit-identical at 16 and 32 under `GFX906_QWEN4_EXACT_GEMV=1` and split-vs-unsplit
 identical under the shipped arm too.
 
 **Updated by R120 (2026-12-13):** **217 -> 234-247** at 235 tokens and **193 -> 234-247** at 4096, in two
@@ -97,7 +97,7 @@ is only 0.16 ms). (b) The union GEMV's `grid.x` was `240/nassign` -- right at R8
 chunk's: nassign 64 asked for **3** blocks of 448 and ran at 341 GB/s against 441, so `moe_union_bx` doubles
 the budget past 32 (`r28_union` measures 84.5 -> 65.3 us for 28.8 MB) for +3-4%; `rows/iter 2` is another
 15% and is an instantiation job, not a question. Launches a prompt token: 330 -> ~286. Both changes are
-bit-identical (chunks 4/8/16 under `LLMGINE_EXACT_GEMV=1`, and the union's grid is a schedule not a result:
+bit-identical (chunks 4/8/16 under `GFX906_QWEN4_EXACT_GEMV=1`, and the union's grid is a schedule not a result:
 every union kernel's row loop is strided); KL unchanged (1.257e-02 single/batch, 9.574e-03 chunk 8/16,
 argmax 198); 545 rungs; decode and `--batch` untouched. The chunk ladder did not move (chunk 4 180, **8**
 234-247, 16 209-212), so §3 item 2 still buys nothing on its own; what is left is the two structural items:
@@ -128,7 +128,7 @@ was not the deep arm: the attention block's `wo` (2048x4096) was running at **de
 84 MB a token, because it sat inside the per-token loop with the KV cell.  It is one launch a chunk now, and
 the shallow expert `down` (nblk 8) stopped giving a row 32 lanes when it has 8 blocks.  Prefill
 **181-186 -> 198** tok/s at 235 tokens, **160 -> 177** at 4096, `--batch 4` 151 -> 161.7.  The KL moved from
-8.997e-03 (below the harness) to 1.257e-02 (inside R83's band) with the lane change; `LLMGINE_NO_LPR8`
+8.997e-03 (below the harness) to 1.257e-02 (inside R83's band) with the lane change; `GFX906_QWEN4_NO_LPR8`
 restores the old arm.  `#pragma unroll 2` in the deep walk was measured and is *slower* (5%, register
 pressure); the split-K arm R117 reported as slower never actually ran on those shapes -- R119 found the bug,
 and with the split active it is a wash with a better KL.
@@ -138,7 +138,7 @@ and with the split active it is a wash with a better KL.
 gone), and three of the five GDN state kernels take `grid.y` = the token.  Prefill **131 -> 181-186** tok/s
 at 235 tokens, **119 -> 160** at 4096, `--batch 4` 120 -> 151, and decode 65.8 -> **72.1** at 4K from the
 removed sync alone.  The depth arm (16 lanes a row) is what the chunk paths now ship: it is not
-bit-identical, so `LLMGINE_EXACT_GEMV=1` keeps the exact arms for bisecting, and the KL against the harness
+bit-identical, so `GFX906_QWEN4_EXACT_GEMV=1` keeps the exact arms for bisecting, and the KL against the harness
 is *lower* with it on (7.762e-03 vs 8.997e-03, harness 9.127e-03).  Item 2 was re-priced again: a longer
 chunk buys only the part of the profile that scales with the weights, which is 33% of it now (§4).
 
@@ -325,7 +325,7 @@ three of the five GDN state kernels.  What that measured, for the items that are
 - R83's "keep the host `expf` for bit-exactness" rule no longer buys what it did: once the depth arm
   reassociates the GEMVs, a bit-identical *model* output is not on the table anyway, and the device
   sigmoid measured 8.997e-03 against the host arm's 9.717e-03 (both in band, both argmax 198).  The env
-  knob pattern (`LLMGINE_EXACT_GEMV`, `LLMGINE_LPR_MIN`) is how the arms stay comparable.
+  knob pattern (`GFX906_QWEN4_EXACT_GEMV`, `GFX906_QWEN4_LPR_MIN`) is how the arms stay comparable.
 - The conv and the delta-rule step are the two that *cannot* take `grid.y` in a prefill chunk: every
   token updates the same state, so their order is the recurrence.  Batching them means a token loop
   *inside* the kernel (and a chunked scan if the tokens' updates were independent, which they are not

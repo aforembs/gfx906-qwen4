@@ -8,10 +8,10 @@
 #include <cstdio>
 #include <cmath>
 #include <vector>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define CK(x) do { hipError_t e=(x); if(e){printf("HIP %s %d\n",hipGetErrorString(e),__LINE__);return 1;} } while(0)
 

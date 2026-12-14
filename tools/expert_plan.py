@@ -6,7 +6,7 @@ gate is "82%+ hit" at Mini's 8K.  What decides the arena is arithmetic plus one
 distribution, and this tool is both:
 
   * the arena arithmetic is exact -- dense weights, the KV classes, runtime scratch
-    and the slot size all come from measured numbers (include/llmgine/ctx.hpp,
+    and the slot size all come from measured numbers (include/gfx906-qwen4/ctx.hpp,
     MEASUREMENTS.md, tools/roofline.py);
   * the distribution is *not* fully measured.  A routing trace is what would settle
     it (`strata --dump-routing FILE` writes one), and until this repo can produce one

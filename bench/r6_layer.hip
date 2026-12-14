@@ -12,7 +12,7 @@
 //   layers = how many layer-executions to project onto (default 48: Mini's 24
 //            layers with the [6,18) core run 3x)
 //   --ctx  = context size; sets the cells of each attention class from
-//            include/llmgine/ctx.hpp and prints what a token costs in KV at that
+//            include/gfx906-qwen4/ctx.hpp and prints what a token costs in KV at that
 //            context for both models (the switchable 64k / 128k / 256k profile)
 //
 // Phases, in order, each timed separately and each checked against a CPU
@@ -32,18 +32,18 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
-#include "llmgine/q8.hpp"
-#include "llmgine/ctx.hpp"
+#include "gfx906-qwen4/q8.hpp"
+#include "gfx906-qwen4/ctx.hpp"
 #include "kernels/q8_gemv.hip"      // WAVE, wave_sum, dot8_ilp4, the GEMV
 #include "kernels/layer.hip"        // needs the above
-#include "llmgine/iq.hpp"           // IQ4_NL (R21) -- needs WAVE from q8_gemv.hip
-#include "llmgine/iq2xxs.hpp"       // IQ2_XXS (R25)
-#include "llmgine/q20.hpp"          // Q2_0 (R23)
-#include "llmgine/iq3s.hpp"         // IQ3_S (R29) -- Qwen4's gate|up pack
-#include "llmgine/q4k.hpp"          // Q4_K (R16)  -- Qwen4's down pack
-#include "llmgine/gdn.hpp"          // the gated delta-net step (R54) -- 30 of Qwen4's 40 layers
+#include "gfx906-qwen4/iq.hpp"           // IQ4_NL (R21) -- needs WAVE from q8_gemv.hip
+#include "gfx906-qwen4/iq2xxs.hpp"       // IQ2_XXS (R25)
+#include "gfx906-qwen4/q20.hpp"          // Q2_0 (R23)
+#include "gfx906-qwen4/iq3s.hpp"         // IQ3_S (R29) -- Qwen4's gate|up pack
+#include "gfx906-qwen4/q4k.hpp"          // Q4_K (R16)  -- Qwen4's down pack
+#include "gfx906-qwen4/gdn.hpp"          // the gated delta-net step (R54) -- 30 of Qwen4's 40 layers
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)

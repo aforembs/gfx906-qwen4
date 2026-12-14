@@ -18,16 +18,16 @@
 // engine will use, so a profiler run sees the real thing and nothing else.
 // the ablation arms cost 4 extra kernel instantiations each, so they are behind a
 // flag: only the profiling tool asks for them (R8).
-#define LLMGINE_ABLATION 1
+#define GFX906_QWEN4_ABLATION 1
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <vector>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)

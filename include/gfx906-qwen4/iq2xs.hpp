@@ -19,9 +19,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct iq2xs_block {           // 74 bytes, 256 values -- ggml's block_iq2_xs
     __half   d;
@@ -753,4 +753,4 @@ inline void launch_gemv_moe_group_iq2xs(const void * W, const void * Aq, const v
     if (e != hipSuccess) printf("  iq2xs group failed: %s (nblk %d)\n", hipGetErrorString(e), nblk);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

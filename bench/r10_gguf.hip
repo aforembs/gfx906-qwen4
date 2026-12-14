@@ -15,9 +15,9 @@
 #include <string>
 #include <vector>
 
-#include "llmgine/gguf.hpp"
+#include "gfx906-qwen4/gguf.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 static uint64_t file_size(FILE * f) {
     const long p = ftell(f);

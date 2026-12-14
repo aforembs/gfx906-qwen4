@@ -31,9 +31,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct q20_block {             // 18 bytes, 64 values -- ggml's block_q2_0
     __half  d;
@@ -126,7 +126,7 @@ __device__ inline void q20_build_table(uint32_t * tab, int tid, int nthreads) {
     __syncthreads();
 }
 
-// SLOTS = ceil(nblk / LPR), LPR = lanes per row (WAVE or WAVE/2), as in include/llmgine/iq.hpp.
+// SLOTS = ceil(nblk / LPR), LPR = lanes per row (WAVE or WAVE/2), as in include/gfx906-qwen4/iq.hpp.
 // nblk counts 32-value blocks, so it must be even (two per Q2_0 block).
 template <int SLOTS, int LPR = WAVE>
 __global__ __launch_bounds__(256, 2)
@@ -295,4 +295,4 @@ inline void launch_gemv_moe_union_q20(const void * W, const void * Aq, const voi
     if (e != hipSuccess) printf("  q20 union failed: %s (nblk %d)\n", hipGetErrorString(e), nblk);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

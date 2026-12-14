@@ -32,13 +32,13 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"      // WAVE, and the GEMV launchers
-#include "llmgine/quant.hpp"        // needs WAVE from the above
-#include "llmgine/hc.hpp"
+#include "gfx906-qwen4/quant.hpp"        // needs WAVE from the above
+#include "gfx906-qwen4/hc.hpp"
 #include "kernels/layer.hip"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)

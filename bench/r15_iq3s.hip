@@ -21,16 +21,16 @@
 #include <algorithm>
 #include <functional>
 #include <string>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"      // WAVE, wave_sum, dot8_ilp4, the Q8 arm
-#include "llmgine/iq.hpp"
-#include "llmgine/iq3xxs.hpp"
-#include "llmgine/iq2xxs.hpp"
-#include "llmgine/iq3s.hpp"
-#include "llmgine/iq2xs.hpp"
-#include "llmgine/iq2s.hpp"
+#include "gfx906-qwen4/iq.hpp"
+#include "gfx906-qwen4/iq3xxs.hpp"
+#include "gfx906-qwen4/iq2xxs.hpp"
+#include "gfx906-qwen4/iq3s.hpp"
+#include "gfx906-qwen4/iq2xs.hpp"
+#include "gfx906-qwen4/iq2s.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 // R50: device-side repacks for the fix the ablation ladder points at.  The first gives every sub-block a
 // real scale nibble pair (the bench packer leaves them zero, which would hide an indexing slip); the

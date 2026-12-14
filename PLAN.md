@@ -1,4 +1,4 @@
-# llmgine — an MoE inference engine for gfx906 with 256K of Q8 context
+# gfx906-qwen4 — an MoE inference engine for gfx906 with 256K of Q8 context
 
 Status: plan, revised 2026-12-09 after R1-R84. P0 is done; P1-P3 are kernel-complete and
 **P1's forward pass is verified end to end on the current reference file, through the correctness
@@ -249,7 +249,7 @@ that turned into, now enforced by `bench/r1_dot.hip --smoke`:
 Reuse, do not rewrite: the GGUF reader, tokenizer, chat templates and the
 quantised block formats (`Q8_0`, `IQ2/IQ3/IQ4` decode tables) come from the
 vendored `llama.cpp` tree already on this machine — it has `qwen4exp.cpp` (and
-`inkling2.cpp`, which the plan no longer uses), so model *support* is free. `llmgine`
+`inkling2.cpp`, which the plan no longer uses), so model *support* is free. `gfx906-qwen4`
 takes: its own memory planner, its own stream scheduler, its own HIP kernels and
 its own KV tiering. That is ~70% of the code and 100% of the performance
 question. Forking Strata instead is the honest alternative if the goal drifts to
@@ -462,7 +462,7 @@ Each gate is a number, measured with the harness from P0, on this machine.
 | P0 (1 wk) | harness: per-phase timers, bytes-per-tier counters, a PyTorch reference for `qwen4_exp`, int8-vs-fp16 microbenchmark | reproduce 42 tok/s with a phase breakdown that accounts for >=90% of the 23.8 ms |
 | P1 (2 wk) | single-GPU runner: dense layers, embeddings, sampler, attention, `gemv_q8_batched`; Qwen4 without MoE | Qwen4 8K, temp 0: mean KL < 0.01 vs the reference; >=110 tok/s (the phase sum is 110-111, so the gate is "the runner does not lose the bench"). **The forward pass it wraps is done, its KL is 9.127e-03 at ten tokens (R76, inside the gate), and the runner exists and reproduces it (R78) at 8.8 tok/s (26.0 with the expert gather skipped). The >=110 tok/s half is 2x what llama.cpp (56.0) and Strata (49.2-66.9) achieve on gfx906 (R79), so it is a stretch gate, not a restatement of the bench.** **The KL's remaining 1.3x over the gate came from the KV cell, unless the cell changes first; the runner is what remains, and it is a scheduling exercise now, not a correctness one** |
 
-The context size is a switch from P1 onwards: `include/llmgine/ctx.hpp` defines 64k /
+The context size is a switch from P1 onwards: `include/gfx906-qwen4/ctx.hpp` defines 64k /
 128k / 256k with the KV accounting, and both `bench/r6_layer.hip --ctx` and
 `tools/roofline.py --ctx` take those names (R12).  At 256k the measured decode path
 costs Qwen3.8-Flash-Next 4.2 ms of attention (52 MB per step, because the indexer
@@ -535,7 +535,7 @@ one layer with a per-phase breakdown and a CPU reference per phase -- and since 
 *shipped* expert packs (IQ2_XXS gate|up, Q2_0 down) rather than the abandoned Q8 repack, which
 puts one Mini-shaped layer at **185.6 us and a 103.7 tok/s projection**, the expert phase being
 1.24x faster for 3.2x fewer bytes than the repack -- and **0.173-0.178 ms/layer and 109-111 tok/s**
-since R38 set rows-per-wave to 1 on the dense GEMV (qkv 415 -> 523 GB/s, out-proj 404 -> 502).  The runner itself is **one quarter written**: `include/llmgine/loader.hpp` +
+since R38 set rows-per-wave to 1 on the dense GEMV (qkv 415 -> 523 GB/s, out-proj 404 -> 502).  The runner itself is **one quarter written**: `include/gfx906-qwen4/loader.hpp` +
 `bench/r16_loader.hip` mmap a shard, resolve every tensor, dequantise the dense formats the kernels
 cannot read (BF16/F32/F16/Q8_0/Q6_K, cross-checked against llama.cpp's decoders on real bytes), and
 run three real tensors through their kernels -- the router (BF16, 8.58 us), an in-place IQ3_S

@@ -16,11 +16,11 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"      // WAVE, wave_sum, dot8_ilp4, the Q8 arm
-#include "llmgine/q4k.hpp"          // needs the above
+#include "gfx906-qwen4/q4k.hpp"          // needs the above
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
@@ -44,7 +44,7 @@ int main(int argc, char ** argv) {
             hrow[i] = 0.5f * sinf((float)((r * 31 + i) % 10007) * 0.0013f);
         // Q8 SoA: the layout the current kernels read
         pack_q8_soa_row(hrow.data(), &hq8[(size_t)r * nblk * QK8_0], &hd8[(size_t)r * nblk], K);
-        // Q4_K: the shared host packer (include/llmgine/q4k.hpp).  The bench used to carry a
+        // Q4_K: the shared host packer (include/gfx906-qwen4/q4k.hpp).  The bench used to carry a
         // private copy of this loop, which meant R52's fix to the 6-bit scale/min encoding
         // (all twelve scale bytes must be 0xFF, or sub-blocks 4-7 decode with sc=15 instead of
         // 63) reached the benches that call pack_q4k_rows and not this one.

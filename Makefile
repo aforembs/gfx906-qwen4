@@ -1,4 +1,4 @@
-# llmgine benchmarks.  There is no engine to build yet (PLAN.md P1), only the
+# gfx906-qwen4 benchmarks.  There is no engine to build yet (PLAN.md P1), only the
 # kernels and the harnesses that decide whether they are worth keeping.
 #
 # Toolchain is pinned because gfx906 is unofficial in ROCm 7.2 (PLAN.md R5):
@@ -17,7 +17,7 @@ HIPFLAGS    ?= -O3 -Wno-deprecated-declarations -I include -I . --offload-arch=$
 
 BENCHES     := r1_dot r2_moe r3_focus r5_pattern r6_layer r7_tier r8_q4k r9_arena r10_gguf r11_iq r12_q20 r13_iq3 r14_iq2 r15_iq3s r16_loader r17_dense r18_wide r19_kv r20_router r22_narrow r23_gdn r24_qsa r25_ple r26_forward r27_runner r27_quad r28_union r31_tile r32_deep r33_depth r34_tile r35_group
 
-HEADERS     := include/llmgine/q8.hpp include/llmgine/q4k.hpp include/llmgine/arena.hpp include/llmgine/gguf.hpp include/llmgine/iq.hpp include/llmgine/q20.hpp include/llmgine/iq3xxs.hpp include/llmgine/iq2xxs.hpp include/llmgine/iq3s.hpp include/llmgine/iq2xs.hpp include/llmgine/iq2s.hpp include/llmgine/iq1m.hpp include/llmgine/iq1s_grid.h include/llmgine/loader.hpp include/llmgine/ctx.hpp include/llmgine/gdn.hpp include/llmgine/hc.hpp include/llmgine/attn.hpp include/llmgine/qsa.hpp include/llmgine/ple.hpp include/llmgine/quant.hpp include/llmgine/f32.hpp include/llmgine/tokenizer.hpp
+HEADERS     := include/gfx906-qwen4/q8.hpp include/gfx906-qwen4/q4k.hpp include/gfx906-qwen4/arena.hpp include/gfx906-qwen4/gguf.hpp include/gfx906-qwen4/iq.hpp include/gfx906-qwen4/q20.hpp include/gfx906-qwen4/iq3xxs.hpp include/gfx906-qwen4/iq2xxs.hpp include/gfx906-qwen4/iq3s.hpp include/gfx906-qwen4/iq2xs.hpp include/gfx906-qwen4/iq2s.hpp include/gfx906-qwen4/iq1m.hpp include/gfx906-qwen4/iq1s_grid.h include/gfx906-qwen4/loader.hpp include/gfx906-qwen4/ctx.hpp include/gfx906-qwen4/gdn.hpp include/gfx906-qwen4/hc.hpp include/gfx906-qwen4/attn.hpp include/gfx906-qwen4/qsa.hpp include/gfx906-qwen4/ple.hpp include/gfx906-qwen4/quant.hpp include/gfx906-qwen4/f32.hpp include/gfx906-qwen4/tokenizer.hpp
 
 # The second implementation for R33's decoder cross-check: llama.cpp's own ggml-quants.c, compiled
 # as-is and linked into r17_dense (bench/ggml_ref.c is the shim that stubs the three ggml.c
@@ -28,7 +28,7 @@ GGML_SRC    := $(LLAMACPP)/ggml/src/ggml-quants.c
 REF_OBJS    := $(if $(wildcard $(GGML_SRC)),build/ggml_quants.o build/ggml_ref.o)
 
 .PHONY: all smoke log clean versions
-all: $(addprefix build/,$(BENCHES)) build/llmgine-tokenize
+all: $(addprefix build/,$(BENCHES)) build/gfx906-qwen4-tokenize
 
 build/%: bench/%.hip kernels/q8_gemv.hip kernels/layer.hip $(HEADERS)
 	@mkdir -p build
@@ -42,7 +42,7 @@ build/r17_dense: bench/r17_dense.hip kernels/q8_gemv.hip $(HEADERS) $(REF_OBJS)
 # compiler, not $(HOSTCC), which is hipcc's host compiler g++.
 # The tokenizer is host-only (no HIP): a tool, not a bench, so it can be the reference side of a
 # diff against llama.cpp's llama-tokenize (tools/tok_diff.py).
-build/llmgine-tokenize: tools/tokenize.cpp include/llmgine/tokenizer.hpp include/llmgine/gguf.hpp include/llmgine/unicode_class.hpp
+build/gfx906-qwen4-tokenize: tools/tokenize.cpp include/gfx906-qwen4/tokenizer.hpp include/gfx906-qwen4/gguf.hpp include/gfx906-qwen4/unicode_class.hpp
 	@mkdir -p build
 	$(HOSTCC) -O2 -std=c++17 -I include -I . $< -o $@
 
@@ -66,4 +66,4 @@ versions:
 	@echo "flags: $(HIPFLAGS)"
 
 clean:
-	rm -f $(addprefix build/,$(BENCHES)) build/llmgine-tokenize build/ggml_quants.o build/ggml_ref.o
+	rm -f $(addprefix build/,$(BENCHES)) build/gfx906-qwen4-tokenize build/ggml_quants.o build/ggml_ref.o

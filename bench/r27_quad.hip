@@ -1,6 +1,6 @@
 // r27_quad: three ways to sum a 4-lane group on gfx906, and which one is actually a sum.
 //
-// Why this exists: k_hc_pre (include/llmgine/hc.hpp) collapsed Qwen4's four hyper-connection streams
+// Why this exists: k_hc_pre (include/gfx906-qwen4/hc.hpp) collapsed Qwen4's four hyper-connection streams
 // with
 //
 //     v + xor_bcast(v, 1) + xor_bcast(v, 2)
@@ -30,10 +30,10 @@
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <vector>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define CK(x) do { hipError_t e=(x); if(e){printf("HIP %s %d\n",hipGetErrorString(e),__LINE__);return 1;} } while(0)
 

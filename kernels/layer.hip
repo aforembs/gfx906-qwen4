@@ -15,9 +15,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // ---------------------------------------------------------------- rmsnorm + Q8
 //
@@ -1906,4 +1906,4 @@ inline void launch_kv_write_jobs(const kv_job * jobs, int njobs, int nkv, int D,
     k_kv_write_jobs<<<bx, 128, 0, s>>>(jobs, njobs, nkv, D, T);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

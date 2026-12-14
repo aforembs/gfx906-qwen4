@@ -7,7 +7,7 @@
 #pragma once
 #include <cstdint>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct uc_range { uint32_t lo, hi; };
 
@@ -289,4 +289,4 @@ inline bool uc_is_mark(uint32_t c)   { return uc_in(UC_MARK, UC_MARK_n, c); }
 inline bool uc_is_number(uint32_t c) { return uc_in(UC_NUMBER, UC_NUMBER_n, c); }
 inline bool uc_is_space(uint32_t c)  { return uc_in(UC_SPACE, UC_SPACE_n, c); }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

@@ -18,9 +18,9 @@
 // Rows/K default to the expert gate|up shape (2304 x 2304) so the Q4_K number is R16's.
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct iq4nl_block {           // 18 bytes, 32 values -- ggml's block_iq4_nl
     __half  d;
@@ -29,8 +29,8 @@ struct iq4nl_block {           // 18 bytes, 32 values -- ggml's block_iq4_nl
 static_assert(sizeof(iq4nl_block) == 18, "iq4nl_block must be ggml's 18 bytes");
 
 constexpr int QK4_NL = 32;                     // values per IQ4_NL block
-#define LLMGINE_IQ4NL_KS -127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113
-static const signed char kvalues_iq4nl_h[16] = { LLMGINE_IQ4NL_KS };   // host (ref + packer)
+#define GFX906_QWEN4_IQ4NL_KS -127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113
+static const signed char kvalues_iq4nl_h[16] = { GFX906_QWEN4_IQ4NL_KS };   // host (ref + packer)
 // The table is passed as a pointer rather than reached through a __constant__ symbol: with
 // the symbol, the kernel silently read zeros on this toolchain (gfx906, ROCm 7.2) and every
 // dot came out 0 with no launch error -- the failure mode R9 warns about for bad launches.
@@ -187,22 +187,22 @@ inline void launch_gemv_iq4nl(const void * W, const int8_t * Aq, const __half * 
     const int slots = (nblk + lpr - 1) / lpr;     // IQ4_NL has one block per Q8 block
     const int bx = std::min(512, (M + (256 / lpr) - 1) / (256 / lpr));
     if (slots > 3) { printf("  iq4nl: nblk %d needs more than 3 slots at lpr %d\n", nblk, lpr); return; }
-#define LLMGINE_IQ_LAUNCH(S, L) \
+#define GFX906_QWEN4_IQ_LAUNCH(S, L) \
     k_gemv_iq4nl<S, DECODE, L><<<bx, 256, 0, s>>>((const iq4nl_block *)W, Aq, Ad, out, M, nblk, ks)
     if (lpr == WAVE / 2) {
         switch (slots) {
-            case 1: LLMGINE_IQ_LAUNCH(1, WAVE / 2); break;
-            case 2: LLMGINE_IQ_LAUNCH(2, WAVE / 2); break;
-            default: LLMGINE_IQ_LAUNCH(3, WAVE / 2); break;
+            case 1: GFX906_QWEN4_IQ_LAUNCH(1, WAVE / 2); break;
+            case 2: GFX906_QWEN4_IQ_LAUNCH(2, WAVE / 2); break;
+            default: GFX906_QWEN4_IQ_LAUNCH(3, WAVE / 2); break;
         }
     } else {
         switch (slots) {
-            case 1: LLMGINE_IQ_LAUNCH(1, WAVE); break;
-            case 2: LLMGINE_IQ_LAUNCH(2, WAVE); break;
-            default: LLMGINE_IQ_LAUNCH(3, WAVE); break;
+            case 1: GFX906_QWEN4_IQ_LAUNCH(1, WAVE); break;
+            case 2: GFX906_QWEN4_IQ_LAUNCH(2, WAVE); break;
+            default: GFX906_QWEN4_IQ_LAUNCH(3, WAVE); break;
         }
     }
-#undef LLMGINE_IQ_LAUNCH
+#undef GFX906_QWEN4_IQ_LAUNCH
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) printf("  iq4nl launch failed: %s (bx %d nblk %d lpr %d)\n",
                                 hipGetErrorString(e), bx, nblk, lpr);
@@ -302,23 +302,23 @@ inline void launch_gemv_moe_union_iq4nl(const void * W, const void * Aq, const v
     const int slots = (nblk + lpr - 1) / lpr;
     if (slots > 3) { fprintf(stderr, "moe_union_iq4nl: nblk %d\n", nblk); abort(); }
     const dim3 grid = iq_union_grid(rows, nassign, lpr);
-#define LLMGINE_IQU_LAUNCH(S, L) \
+#define GFX906_QWEN4_IQU_LAUNCH(S, L) \
     k_gemv_moe_union_iq4nl<S, DECODE, L><<<grid, 256, 0, s>>>( \
         (const iq4nl_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk, ks)
     if (lpr == WAVE / 2) {
         switch (slots) {
-            case 1: LLMGINE_IQU_LAUNCH(1, WAVE / 2); break;
-            case 2: LLMGINE_IQU_LAUNCH(2, WAVE / 2); break;
-            default: LLMGINE_IQU_LAUNCH(3, WAVE / 2); break;
+            case 1: GFX906_QWEN4_IQU_LAUNCH(1, WAVE / 2); break;
+            case 2: GFX906_QWEN4_IQU_LAUNCH(2, WAVE / 2); break;
+            default: GFX906_QWEN4_IQU_LAUNCH(3, WAVE / 2); break;
         }
     } else {
         switch (slots) {
-            case 1: LLMGINE_IQU_LAUNCH(1, WAVE); break;
-            case 2: LLMGINE_IQU_LAUNCH(2, WAVE); break;
-            default: LLMGINE_IQU_LAUNCH(3, WAVE); break;
+            case 1: GFX906_QWEN4_IQU_LAUNCH(1, WAVE); break;
+            case 2: GFX906_QWEN4_IQU_LAUNCH(2, WAVE); break;
+            default: GFX906_QWEN4_IQU_LAUNCH(3, WAVE); break;
         }
     }
-#undef LLMGINE_IQU_LAUNCH
+#undef GFX906_QWEN4_IQU_LAUNCH
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) printf("  iq4nl union failed: %s (nblk %d lpr %d)\n",
                                 hipGetErrorString(e), nblk, lpr);
@@ -495,4 +495,4 @@ inline void pack_iq4nl_row(const float * x, iq4nl_block * out, int K) {
     }
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

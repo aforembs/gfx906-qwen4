@@ -23,7 +23,7 @@
 //       buffered weight prefetch and 16-byte units per lane.  Both lost and both
 //       are in attic/, with their numbers, so nobody re-derives them (R8).
 //       v7 also carries a diagnostic template parameter (reduction / LDS / weight
-//       loads off at compile time, -DLLMGINE_ABLATION) that produced R8's table.
+//       loads off at compile time, -DGFX906_QWEN4_ABLATION) that produced R8's table.
 //   v10/v11 tried to attack the LDS term that R8's ablation priced at 19 us of 62:
 //       hoisting the reads out of the dot loop, and register-blocking two rows
 //       against one read.  Both spill at 2 blocks/CU and lose 3-7x; the register
@@ -62,9 +62,9 @@
 #include <hip/hip_fp16.h>
 #include <cstdio>
 #include <cstdlib>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 inline constexpr int WAVE = 64;          // gfx906 is wave64
 inline constexpr int GRP_INTS = 32;      // 128 int8 values per q8_block_x4
@@ -3176,7 +3176,7 @@ inline void launch_gemm_q8_tile(const void * Wq, const void * Wd, const void * A
     // R131: LPR/NT dispatch from the tile bench after the split-half LDS/weight layouts: nblk <= 8 wants
     // LPR4/NT128; nblk 16/128 want LPR8/NT256; M12288 nblk64 (qkvz) wants LPR4/NT128; M8192 nblk64
     // (attn q) wants LPR8/NT256.  Forced RPW=1 (the shipped T32 form).
-#define LLMGINE_TILE_ARM(LP, NTH)                                                                     \
+#define GFX906_QWEN4_TILE_ARM(LP, NTH)                                                                     \
     do {                                                                                              \
         constexpr size_t lds = (size_t)T * (LP) * 36;                                                 \
         constexpr int rows = ((NTH) / (LP)) * RPW;                                                    \
@@ -3185,12 +3185,12 @@ inline void launch_gemm_q8_tile(const void * Wq, const void * Wd, const void * A
             (const int8_t *)Wq, (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk); \
         return;                                                                                       \
     } while (0)
-    if (nblk <= 8) { LLMGINE_TILE_ARM(4, 128); }
-    if (nblk <= 16 || nblk >= 96) { LLMGINE_TILE_ARM(8, 256); }
-    if (M >= 11000) { LLMGINE_TILE_ARM(4, 128); }
-    if (M >= 4096) { LLMGINE_TILE_ARM(8, 256); }
-    LLMGINE_TILE_ARM(16, 256);
-#undef LLMGINE_TILE_ARM
+    if (nblk <= 8) { GFX906_QWEN4_TILE_ARM(4, 128); }
+    if (nblk <= 16 || nblk >= 96) { GFX906_QWEN4_TILE_ARM(8, 256); }
+    if (M >= 11000) { GFX906_QWEN4_TILE_ARM(4, 128); }
+    if (M >= 4096) { GFX906_QWEN4_TILE_ARM(8, 256); }
+    GFX906_QWEN4_TILE_ARM(16, 256);
+#undef GFX906_QWEN4_TILE_ARM
 }
 
 template <int T, int RPW, int NJOB, int LPR, int NT>
@@ -3358,7 +3358,7 @@ inline void launch_gemv_soa_deep_split_batched(const void * Wq, const void * Wd,
 inline void launch_gemv_soa_deep_split_any(const void * Wq, const void * Wd, const void * Aq,
                                           const void * Ad, float * part, float * out, int M, int nblk,
                                           int BATCH, int ksplit, hipStream_t s) {
-#define LLMGINE_SPLIT_CASE(KS)                                                                        \
+#define GFX906_QWEN4_SPLIT_CASE(KS)                                                                        \
     if (BATCH == 32) return launch_gemv_soa_deep_split<32, true, KS, 8>(Wq, Wd, Aq, Ad, part, out, M, nblk, s); \
     if (BATCH == 16) return launch_gemv_soa_deep_split<16, true, KS, 8>(Wq, Wd, Aq, Ad, part, out, M, nblk, s); \
     if (BATCH == 8)  return launch_gemv_soa_deep_split<8, true, KS, 8>(Wq, Wd, Aq, Ad, part, out, M, nblk, s); \
@@ -3366,12 +3366,12 @@ inline void launch_gemv_soa_deep_split_any(const void * Wq, const void * Wd, con
     if (BATCH == 2)  return launch_gemv_soa_deep_split<2, true, KS, 8>(Wq, Wd, Aq, Ad, part, out, M, nblk, s); \
     return launch_gemv_soa_deep_split<1, true, KS, 8>(Wq, Wd, Aq, Ad, part, out, M, nblk, s);
     switch (ksplit) {
-        case 16: LLMGINE_SPLIT_CASE(16)
-        case 8:  LLMGINE_SPLIT_CASE(8)
-        case 4:  LLMGINE_SPLIT_CASE(4)
-        default: LLMGINE_SPLIT_CASE(2)
+        case 16: GFX906_QWEN4_SPLIT_CASE(16)
+        case 8:  GFX906_QWEN4_SPLIT_CASE(8)
+        case 4:  GFX906_QWEN4_SPLIT_CASE(4)
+        default: GFX906_QWEN4_SPLIT_CASE(2)
     }
-#undef LLMGINE_SPLIT_CASE
+#undef GFX906_QWEN4_SPLIT_CASE
 }
 
 // One entry point for any row length, which is what a runner wants: the register-resident kernel
@@ -3734,7 +3734,7 @@ inline void launch_gemv_soa_batch_v7(const void * Wq, const void * Wd, const voi
 #undef V7
 }
 
-#ifdef LLMGINE_ABLATION
+#ifdef GFX906_QWEN4_ABLATION
 // The R8 ablation arms.  Each one is a real instantiation of v7 with a piece
 // removed, so the pieces can be timed separately instead of argued about:
 //   1 = no cross-lane reduction, 2 = activation from a register constant (no LDS
@@ -3783,7 +3783,7 @@ inline void launch_gemv_soa_batch_v7_abl(const void * Wq, const void * Wd, const
 #undef V7A_P
 #undef V7A
 }
-#endif  // LLMGINE_ABLATION
+#endif  // GFX906_QWEN4_ABLATION
 
 // v5 launcher: no dynamic LDS at all, so occupancy is VGPR/LDS-free; the block
 // cap is the row-group count (2 blocks per CU keeps the launch_bounds honest).
@@ -3805,4 +3805,4 @@ inline void launch_gemv_soa_batch_v5(const void * Wq, const void * Wd, const voi
     }
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

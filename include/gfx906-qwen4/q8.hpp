@@ -10,7 +10,7 @@
 #include <cmath>
 #include <hip/hip_fp16.h>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 constexpr int QK8_0 = 32;
 
@@ -122,7 +122,7 @@ inline constexpr int Q8_SOA_ALIGN = 32;
 // cliff, not a slope.  bx 7 is the top of the chunk-16 curve too (284 against 278 at bx 3 and 278 at bx 15).
 // The decode arms (nassign <= 8) keep R85's 240 blocks untouched.
 // R126 probe: `> 0` overrides the block budget above (the whole grid is `cap` blocks, spread over
-// `nassign` assignment rows).  Set from `LLMGINE_UNION_CAP`; 0 keeps the shipped rule.
+// `nassign` assignment rows).  Set from `GFX906_QWEN4_UNION_CAP`; 0 keeps the shipped rule.
 inline int moe_union_cap = 0;
 inline int moe_group_bx = 0;            // R129: block rows per expert slot in the grouped union (0 = default)
 inline int moe_group_g = 4;             // R129: assignments per grouped union CTA
@@ -138,4 +138,4 @@ inline int moe_union_bx(int rows, int nassign, int rows_per_iter = 4) {
     return bx;
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

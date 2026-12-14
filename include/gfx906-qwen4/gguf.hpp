@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // ggml tensor types we may meet.  Values are ggml's and must not be renumbered.
 enum ggml_type_t : uint32_t {
@@ -43,7 +43,7 @@ enum ggml_type_t : uint32_t {
 };
 
 // (bytes per block, values per block).  Q4_K = 144 bytes per 256 values is the pack in
-// include/llmgine/q4k.hpp -- if these ever disagree, one of the two is wrong.
+// include/gfx906-qwen4/q4k.hpp -- if these ever disagree, one of the two is wrong.
 struct ggml_type_traits_t { uint32_t type_size; uint32_t blck_size; const char * name; };
 
 inline const ggml_type_traits_t * ggml_traits(uint32_t type) {
@@ -321,4 +321,4 @@ private:
     GgufVocab vocab_;
 };
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

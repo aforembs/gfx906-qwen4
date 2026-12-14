@@ -35,10 +35,10 @@
 #include <vector>
 #include <algorithm>
 
-#include "llmgine/gguf.hpp"
-#include "llmgine/unicode_class.hpp"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/unicode_class.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // ---------------------------------------------------------------- codepoint helpers
 struct UcFlags {
@@ -430,4 +430,4 @@ private:
     std::unordered_map<unsigned char, std::vector<int32_t>> by_first_;
 };
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

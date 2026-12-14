@@ -26,7 +26,7 @@
 //   1. coverage      the 1079 dense tensors, in three buckets: read in place (a kernel exists),
 //                    dequantised at load (a decoder exists), or missing one
 //   2. decoders      Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0: loader vs llama.cpp's dequantize_row_*,
-//                    and Q4_K's second implementation in include/llmgine/q4k.hpp, on real rows
+//                    and Q4_K's second implementation in include/gfx906-qwen4/q4k.hpp, on real rows
 //   3. Q4_K in place the 0.30 GB of Q4_K dense tensors need no conversion at all: the R16 kernel
 //                    on the file's bytes, checked against a dot over the loader's own floats
 //   4. load path     the whole dense set through dequantise+pack at 1..32 threads, GB/s and the
@@ -45,13 +45,13 @@
 #include <vector>
 #include <map>
 #include <algorithm>
-#include "llmgine/q8.hpp"
-#include "llmgine/gguf.hpp"
+#include "gfx906-qwen4/q8.hpp"
+#include "gfx906-qwen4/gguf.hpp"
 #include "kernels/q8_gemv.hip"
-#include "llmgine/q4k.hpp"
-#include "llmgine/loader.hpp"
+#include "gfx906-qwen4/q4k.hpp"
+#include "gfx906-qwen4/loader.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
@@ -65,7 +65,7 @@ static double now_ms() {
 // trivial ones: BF16/F32/F16 are bit twiddles, and R32 already ran BF16 through its kernel).
 // Weak: a build without the vendored tree (no $(LLAMACPP)) links, and arm 2 then reports itself
 // unchecked instead of the bench quietly becoming a one-implementation check.
-extern "C" int llmgine_ref_dequant(uint32_t type, const void * src, float * out, long long K)
+extern "C" int gfx906_qwen4_ref_dequant(uint32_t type, const void * src, float * out, long long K)
     __attribute__((weak));
 
 static const char * fmt_name(uint32_t type) {
@@ -165,7 +165,7 @@ int main(int argc, char ** argv) {
     // vs llama.cpp and (Q4_K) vs q4k.hpp's host twin as well.
     printf("\n2. decoders   loader vs llama.cpp's dequantize_row_*, on the file's own rows\n");
     int ref_checked = 0;
-    if (!llmgine_ref_dequant) {
+    if (!gfx906_qwen4_ref_dequant) {
         printf("   no reference: build/ggml_quants.o is missing (set LLAMACPP in the Makefile)\n");
     }
     for (uint32_t type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M, GGML_TYPE_Q8_0}) {
@@ -181,7 +181,7 @@ int main(int argc, char ** argv) {
             if (!t || c.n_bytes() > t->n_bytes()) t = &c;
         }
         if (!t) { printf("   %-8s no tensor of this type in this shard\n", fmt_name(type)); continue; }
-        if (!llmgine_ref_dequant) continue;
+        if (!gfx906_qwen4_ref_dequant) continue;
         const int K = (int)t->dims[0];
         const int M = (int)(t->n_elements() / t->dims[0]);
         const size_t row_bytes = (size_t)t->n_bytes() / (size_t)M;
@@ -194,7 +194,7 @@ int main(int argc, char ** argv) {
             const uint8_t * row = src + (size_t)r * row_bytes;
             const bool ok = dequant_row(type, row, got.data(), K);
             if (!ok) { ref_ok = 0; break; }
-            if (!llmgine_ref_dequant(type, row, ref.data(), K)) { ref_ok = 0; break; }
+            if (!gfx906_qwen4_ref_dequant(type, row, ref.data(), K)) { ref_ok = 0; break; }
             float mag = 0, e = 0;
             for (int j = 0; j < K; ++j) {
                 mag += fabsf(ref[j]);
@@ -239,7 +239,7 @@ int main(int argc, char ** argv) {
         return best;
     };
 
-    printf("\n3. in place   Q4_K through include/llmgine/q4k.hpp's kernel, on the file's bytes\n");
+    printf("\n3. in place   Q4_K through include/gfx906-qwen4/q4k.hpp's kernel, on the file's bytes\n");
     {
         const GgufTensor * t = nullptr;
         for (const auto & c : shard.file.tensors()) {

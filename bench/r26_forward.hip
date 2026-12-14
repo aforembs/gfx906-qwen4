@@ -32,7 +32,7 @@
 // LLAMA_DEBUG_FILTER is not a convenience: without it the dump includes every KV cache view, and one
 // of those is 110 MB of text.  LLAMA_DEBUG_PREC is not optional either -- %12.4f cannot check a
 // normalisation (R58).  Both flags live in llama.cpp's common/debug.cpp and examples/eval-callback,
-// where they are marked as llmgine's.  One 14 s CPU run with that filter produces every value below,
+// where they are marked as gfx906-qwen4's.  One 14 s CPU run with that filter produces every value below,
 // and the dump is kept compressed as build/qwen4_layer0.dump.xz -- `xzcat` it and re-run
 // tools/golden_extract.py to regenerate the golden byte for byte (55 tensors, R58-R60).
 //
@@ -64,7 +64,7 @@
 // (10-13), and the ffn half (14-18):
 //
 //   1. ple_embd          the n-gram hash + Q8_0 gather, 16 rows out of the 21.76 GB table (R73)
-//   2. hc_mixed          (1/4) sum_h xn[i][h] * sigmoid(gate[i][h])           (include/llmgine/hc.hpp)
+//   2. hc_mixed          (1/4) sum_h xn[i][h] * sigmoid(gate[i][h])           (include/gfx906-qwen4/hc.hpp)
 //   3. qkvz              attn_qkv_gate (Q4_K in this file, repacked Q8 SoA) x hc_mixed   12288 rows
 //   4. gate / beta       ssm_a * softplus(alpha + dt), sigmoid(beta)
 //   5. conv_output_silu  conv1d(4 taps) + silu over 8192 channels, cold state
@@ -249,26 +249,26 @@
 #include <vector>
 #include <map>
 #include <algorithm>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"
 #include "kernels/layer.hip"   // the router/top-k and the sampler: launch_router is the entry point
-#include "llmgine/gguf.hpp"
-#include "llmgine/loader.hpp"
-#include "llmgine/hc.hpp"
-#include "llmgine/attn.hpp"
-#include "llmgine/gdn.hpp"
-#include "llmgine/ple.hpp"
-#include "llmgine/iq.hpp"
-#include "llmgine/qsa.hpp"
-#include "llmgine/iq3s.hpp"
-#include "llmgine/iq2s.hpp"   // the expert packs the current file assigns, per layer (R73)
-#include "llmgine/iq3xxs.hpp"
-#include "llmgine/iq2xxs.hpp"
-#include "llmgine/iq2xs.hpp"
-#include "llmgine/iq1m.hpp"   // blk.1's expert gate|up on the current file (R73)
-#include "llmgine/q4k.hpp"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/loader.hpp"
+#include "gfx906-qwen4/hc.hpp"
+#include "gfx906-qwen4/attn.hpp"
+#include "gfx906-qwen4/gdn.hpp"
+#include "gfx906-qwen4/ple.hpp"
+#include "gfx906-qwen4/iq.hpp"
+#include "gfx906-qwen4/qsa.hpp"
+#include "gfx906-qwen4/iq3s.hpp"
+#include "gfx906-qwen4/iq2s.hpp"   // the expert packs the current file assigns, per layer (R73)
+#include "gfx906-qwen4/iq3xxs.hpp"
+#include "gfx906-qwen4/iq2xxs.hpp"
+#include "gfx906-qwen4/iq2xs.hpp"
+#include "gfx906-qwen4/iq1m.hpp"   // blk.1's expert gate|up on the current file (R73)
+#include "gfx906-qwen4/q4k.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)

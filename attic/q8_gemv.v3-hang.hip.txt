@@ -14,9 +14,9 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 inline constexpr int WAVE = 64;        // gfx906 is wave64
 inline constexpr int ROWS = 4;         // rows per wave, for memory parallelism
@@ -234,4 +234,4 @@ inline void launch_gemv_f16(const void * W, const void * A, float * out, int M, 
     k_gemv_f16<<<gemv_blocks(M), 256, 0, s>>>((const __half *)W, (const __half *)A, out, M, K);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

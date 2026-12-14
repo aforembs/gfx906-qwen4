@@ -29,9 +29,9 @@
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstdint>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 constexpr int QK_K = 256;                 // super-block size
 constexpr int K_SCALE_SIZE = 12;
@@ -454,4 +454,4 @@ inline void launch_gemv_moe_union_q4k_any(const void * W, const void * Aq, const
     else                launch_gemv_moe_union_q4k(W, Aq, Ad, out, assign, rows, nblk, nassign, s);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct ctx_size {
     const char * name;      // "64k"
@@ -121,4 +121,4 @@ inline double resident_kv_bytes(const model_kv & m, int ctx, bool q8 = false) {
            (double)m.swa_slots * swa_cells(m, ctx) * cell;
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

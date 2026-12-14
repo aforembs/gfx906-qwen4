@@ -1,13 +1,13 @@
-// llmgine-tokenize: the tokenizer, on a real GGUF, in the same shape as llama-tokenize.
+// gfx906-qwen4-tokenize: the tokenizer, on a real GGUF, in the same shape as llama-tokenize.
 //
-//   ./build/llmgine-tokenize -m model.gguf [-p TEXT | -f FILE | --stdin] [--ids] [--no-bos]
+//   ./build/gfx906-qwen4-tokenize -m model.gguf [-p TEXT | -f FILE | --stdin] [--ids] [--no-bos]
 //                            [--show-count] [--roundtrip] [--timing]
 //
 // The point is the diff: `tools/tok_diff.py` runs this and llama.cpp's own `llama-tokenize` over a
 // corpus and compares the id lists, so "the tokenizer works" is a count of matching prompts rather
 // than an impression.  Output with --ids is the same Python-parseable list llama-tokenize prints.
 //
-//   ./build/llmgine-tokenize -m model.gguf -p "Hello, world!" --ids --no-bos
+//   ./build/gfx906-qwen4-tokenize -m model.gguf -p "Hello, world!" --ids --no-bos
 //   [9419, 11, 1814, 0, 220, 19, 17, 10885, 13]
 #include <cstdio>
 #include <cstdlib>
@@ -16,10 +16,10 @@
 #include <string>
 #include <vector>
 
-#include "llmgine/gguf.hpp"
-#include "llmgine/tokenizer.hpp"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/tokenizer.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 static double now_ms() {
     using C = std::chrono::steady_clock;

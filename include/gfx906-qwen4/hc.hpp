@@ -28,10 +28,10 @@
 // while being 0.57 of the right answer.
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 // Include *after* kernels/q8_gemv.hip: the device half uses WAVE and xor_bcast.
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // The model's hyper-connection geometry (`qwen4exp.hyper_connection.*`).
 struct hc_shape {
@@ -190,4 +190,4 @@ inline void launch_hc_norm(const float * x, const float * w, float * out, int n_
     // engine's rule is that the default is the one the reference reproduces.  Reverted.
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

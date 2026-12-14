@@ -1,4 +1,4 @@
-// llmgine attic: k_gemv_q8s_batch_v9, kept as a measured counter-example (R8).
+// gfx906-qwen4 attic: k_gemv_q8s_batch_v9, kept as a measured counter-example (R8).
 //
 // Idea: the R8 ablation said the LDS activation reads cost 19 us of a 62 us
 // kernel, and v7 reads a lane's 8 ints as two int4s at a 32-byte lane stride --

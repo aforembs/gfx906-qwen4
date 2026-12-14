@@ -14,10 +14,10 @@
 // rather than approximate — the tolerances below are 0.
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 // Include *after* kernels/q8_gemv.hip: WAVE and xor_bcast live there.
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // One block per token, `threads/64` waves, two lanes per Q8 block, each lane owning 16 of the block's
 // 32 values — the same shape as `k_rmsnorm_q8_block` minus the norm, so the two agree about rounding.
@@ -83,4 +83,4 @@ inline void quant_q8_ref(const float * x, int8_t * qs, __half * d, int n) {
     pack_q8_soa_row(x, qs, d, n);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

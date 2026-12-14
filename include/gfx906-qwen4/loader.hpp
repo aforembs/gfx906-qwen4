@@ -20,7 +20,7 @@
 // 0.27 GB/s on one thread.  Every decoder here is checked against llama.cpp's own
 // dequantize_row_* on real file bytes by `bench/r17_dense.hip`; that is the rule R32 paid for.
 //
-// Include *after* include/llmgine/gguf.hpp (and after kernels/q8_gemv.hip for the q8 types).
+// Include *after* include/gfx906-qwen4/gguf.hpp (and after kernels/q8_gemv.hip for the q8 types).
 #pragma once
 
 #include <cstdint>
@@ -36,11 +36,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "llmgine/gguf.hpp"
-#include "llmgine/q8.hpp"
-#include "llmgine/iq1m.hpp"   // the one format only the expert packs use (R73)
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/q8.hpp"
+#include "gfx906-qwen4/iq1m.hpp"   // the one format only the expert packs use (R73)
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct GgufShard {
     GgufFile file;
@@ -160,7 +160,7 @@ inline void dequant_row_q6k(const uint8_t * src, float * out, int K) {
 //   __half d; __half dmin; uint8_t scales[12]; uint8_t qs[128]
 //   value = d * sc[j] * q - dmin * m[j], j = the 32-value sub-block
 // scales[12] holds eight 6-bit scales and eight 6-bit mins, packed (get_scale_min_k4 below, which
-// is llama.cpp's).  include/llmgine/q4k.hpp has a device-side twin of this for the in-place
+// is llama.cpp's).  include/gfx906-qwen4/q4k.hpp has a device-side twin of this for the in-place
 // kernel; the two disagreeing would be a bug in one of them, so r17 checks both against the C
 // reference on the file's own rows.
 inline void scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
@@ -394,4 +394,4 @@ inline DenseLoadStats load_tensor_q8soa(const GgufTensor & t, const uint8_t * sr
     return st;
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

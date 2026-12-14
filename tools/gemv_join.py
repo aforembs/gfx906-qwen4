@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Join the runner's dense-shape log with rocprofv3's per-launch durations.
 
-`LLMGINE_GEMV_LOG=<file>` makes `r27_runner` write one "rows nblk" line per
+`GFX906_QWEN4_GEMV_LOG=<file>` makes `r27_runner` write one "rows nblk" line per
 `gemv_b`/`gemv_multi` call, in launch order.  `rocprofv3 --kernel-trace -f csv`
 records every dispatch's start/end, also in issue order on one stream, but with
 the other kernels (packs, norms, unions) interleaved.  Taking the profile's
@@ -9,7 +9,7 @@ the other kernels (packs, norms, unions) interleaved.  Taking the profile's
 per-shape cost that a per-template aggregate hides -- which is the number that
 decides whether a shape is worth a new decomposition.
 
-  LLMGINE_GEMV_LOG=/tmp/shapes.txt ./build/r27_runner ... --prefill-chunk 16
+  GFX906_QWEN4_GEMV_LOG=/tmp/shapes.txt ./build/r27_runner ... --prefill-chunk 16
   rocprofv3 --kernel-trace -f csv -o /tmp/pf -- ./build/r27_runner ... (same args)
   python3 tools/gemv_join.py /tmp/shapes.txt /tmp/pf_kernel_trace.csv [tokens]
 

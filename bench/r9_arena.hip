@@ -17,7 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
-#include "llmgine/arena.hpp"
+#include "gfx906-qwen4/arena.hpp"
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     printf("HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
@@ -34,7 +34,7 @@ int main(int argc, char ** argv) {
 
     int nl = 0, ne = 0;
     std::vector<std::pair<uint16_t, uint16_t>> ranked;
-    if (!llmgine::read_strp(kDefaultProfile, nl, ne, ranked)) {
+    if (!gfx906_qwen4::read_strp(kDefaultProfile, nl, ne, ranked)) {
         printf("arena: cannot read %s\n", kDefaultProfile);
         return 2;
     }
@@ -43,9 +43,9 @@ int main(int argc, char ** argv) {
            nl, ne, ranked.size(), slots, slab / 1024.0, pos);
 
     const bool static_only = (argc > 4 && !strcmp(argv[4], "static"));
-    llmgine::ExpertArena arena(nl, ne, slots,
-                               static_only ? llmgine::ExpertArena::Static
-                                           : llmgine::ExpertArena::Heat);
+    gfx906_qwen4::ExpertArena arena(nl, ne, slots,
+                               static_only ? gfx906_qwen4::ExpertArena::Static
+                                           : gfx906_qwen4::ExpertArena::Heat);
     arena.seed(ranked);
     printf("      seeded %d slots (per-layer cap %d), profile-ranked, policy %s\n",
            arena.resident_count(), arena.cap_per_layer(), static_only ? "static" : "heat");

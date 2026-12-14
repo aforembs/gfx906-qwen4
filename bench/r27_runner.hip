@@ -32,30 +32,30 @@
 
 // the include order is the kernel headers' contract: q8_gemv defines WAVE/wave_sum/dot8_ilp4, and
 // layer.hip the router and sampler, before any SoA or MoE header is parsed
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 #include "kernels/q8_gemv.hip"
 #include "kernels/layer.hip"
-#include "llmgine/gguf.hpp"
-#include "llmgine/loader.hpp"
-#include "llmgine/quant.hpp"
-#include "llmgine/f32.hpp"
-#include "llmgine/hc.hpp"
-#include "llmgine/attn.hpp"
-#include "llmgine/gdn.hpp"
-#include "llmgine/ple.hpp"
-#include "llmgine/iq.hpp"
-#include "llmgine/qsa.hpp"
-#include "llmgine/iq3s.hpp"
-#include "llmgine/iq2s.hpp"
-#include "llmgine/iq3xxs.hpp"
-#include "llmgine/iq2xxs.hpp"
-#include "llmgine/iq2xs.hpp"
-#include "llmgine/iq1m.hpp"
-#include "llmgine/q4k.hpp"
-#include "llmgine/ctx.hpp"
-#include "llmgine/tokenizer.hpp"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/loader.hpp"
+#include "gfx906-qwen4/quant.hpp"
+#include "gfx906-qwen4/f32.hpp"
+#include "gfx906-qwen4/hc.hpp"
+#include "gfx906-qwen4/attn.hpp"
+#include "gfx906-qwen4/gdn.hpp"
+#include "gfx906-qwen4/ple.hpp"
+#include "gfx906-qwen4/iq.hpp"
+#include "gfx906-qwen4/qsa.hpp"
+#include "gfx906-qwen4/iq3s.hpp"
+#include "gfx906-qwen4/iq2s.hpp"
+#include "gfx906-qwen4/iq3xxs.hpp"
+#include "gfx906-qwen4/iq2xxs.hpp"
+#include "gfx906-qwen4/iq2xs.hpp"
+#include "gfx906-qwen4/iq1m.hpp"
+#include "gfx906-qwen4/q4k.hpp"
+#include "gfx906-qwen4/ctx.hpp"
+#include "gfx906-qwen4/tokenizer.hpp"
 
-using namespace llmgine;
+using namespace gfx906_qwen4;
 
 #define HIPCHK(x) do { hipError_t _e = (x); if (_e) { \
     fprintf(stderr, "HIP error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); exit(3); } } while (0)
@@ -705,15 +705,15 @@ static void bind_slot(int t) {
 // sub-batch that does: the same launches a shorter chunk would have issued, just grouped, and the same
 // arithmetic (the deep arm is bit-identical to the single-row one, and splitting a launch does not change
 // a row's summation order).
-// R116: the depth arm for the chunk paths (16 lanes a row).  `LLMGINE_EXACT_GEMV` turns it off, which is
+// R116: the depth arm for the chunk paths (16 lanes a row).  `GFX906_QWEN4_EXACT_GEMV` turns it off, which is
 // how the two arms are run interleaved and how chunked prefill is still checked bit-for-bit.
-static bool g_lpr_gemv = getenv("LLMGINE_EXACT_GEMV") == nullptr;
+static bool g_lpr_gemv = getenv("GFX906_QWEN4_EXACT_GEMV") == nullptr;
 // R120: the chunk's attention as one launch (blockIdx.z = token), and the three elementwise steps after it
 // as one launch each over the same stacks.  The two knobs are separate so each arms' price is measurable
-// on its own -- `LLMGINE_NO_ATTN_NT` issues the per-token attention pair, `LLMGINE_NO_STACK_ATTN` the
+// on its own -- `GFX906_QWEN4_NO_ATTN_NT` issues the per-token attention pair, `GFX906_QWEN4_NO_STACK_ATTN` the
 // per-token Hadamard/gate/pack (both = the pre-R120 code).
-static bool g_attn_nt = getenv("LLMGINE_NO_ATTN_NT") == nullptr;
-static bool g_attn_stack = getenv("LLMGINE_NO_STACK_ATTN") == nullptr;
+static bool g_attn_nt = getenv("GFX906_QWEN4_NO_ATTN_NT") == nullptr;
+static bool g_attn_stack = getenv("GFX906_QWEN4_NO_STACK_ATTN") == nullptr;
 // R121: depth 8 is the top of the LPR arm's own curve, so a chunk deeper than 8 is split into 8s even when
 // the LDS would hold it.  Measured (rocprofv3, 240-token prompt, per prompt token): the chunk-16 dense arm
 // costs **4.11 - 3.73 = +0.38 ms a token** more than the chunk-8 one, of which the dense GEMVs are *all* of
@@ -721,13 +721,13 @@ static bool g_attn_stack = getenv("LLMGINE_NO_STACK_ATTN") == nullptr;
 // launch is 2-2.5x worse per token than two 8s, which is the LDS-at-36-KB/one-block-a-CU effect R116 saw
 // from the outside (chunk 16 152 against chunk 8's 181) and which r33_depth's table hid, because it measured
 // the head's 248320 rows and not the shapes that end in one pass at 240 blocks.
-// `LLMGINE_NO_SPLIT16` restores the single launch, which is the arm this was measured against.
-static bool g_split16 = getenv("LLMGINE_NO_SPLIT16") == nullptr;
-static bool g_hc_split = getenv("LLMGINE_NO_HC_SPLIT") == nullptr;   // R122
-static bool g_tile = getenv("LLMGINE_NO_TILE") == nullptr;           // R125
-static bool g_tile64 = getenv("LLMGINE_NO_TILE64") == nullptr;       // R131
-static bool g_tile32 = getenv("LLMGINE_TILE16") == nullptr;          // R126: 0 = two launches of 16
-static size_t g_split_lds = getenv("LLMGINE_SPLIT_LDS") ? (size_t)atol(getenv("LLMGINE_SPLIT_LDS"))
+// `GFX906_QWEN4_NO_SPLIT16` restores the single launch, which is the arm this was measured against.
+static bool g_split16 = getenv("GFX906_QWEN4_NO_SPLIT16") == nullptr;
+static bool g_hc_split = getenv("GFX906_QWEN4_NO_HC_SPLIT") == nullptr;   // R122
+static bool g_tile = getenv("GFX906_QWEN4_NO_TILE") == nullptr;           // R125
+static bool g_tile64 = getenv("GFX906_QWEN4_NO_TILE64") == nullptr;       // R131
+static bool g_tile32 = getenv("GFX906_QWEN4_TILE16") == nullptr;          // R126: 0 = two launches of 16
+static size_t g_split_lds = getenv("GFX906_QWEN4_SPLIT_LDS") ? (size_t)atol(getenv("GFX906_QWEN4_SPLIT_LDS"))
                                                         : 0u;       // 0 = blanket split (the shipped arm)
 // R117: a few-row, wide projection (the hyper-connection's 260x8192) cannot fill the card from its rows
 // alone -- 260 rows is 9 blocks of 32 -- so it takes a K-split: `gemv_split_for` picks the largest split
@@ -737,14 +737,14 @@ static size_t g_part_n = 0;
 // the smallest chunk depth that takes the 16-lanes-a-row walk; 4 is measured in R116, 8 is the shipped
 // default (below it the staged activation already fits LDS three blocks a CU, which is what the deep arm
 // needs to beat the exact one -- see r33_depth's table)
-static int g_lpr_min = getenv("LLMGINE_LPR_MIN") ? atoi(getenv("LLMGINE_LPR_MIN")) : 8;
+static int g_lpr_min = getenv("GFX906_QWEN4_LPR_MIN") ? atoi(getenv("GFX906_QWEN4_LPR_MIN")) : 8;
 // R122: a shape log for the dense half, so the profile can be read per *shape* and not per template.  Every
 // `gemv_b`/`gemv_multi` call writes one line in launch order (rows, nblk, and how many launches it became),
 // and `tools/gemv_join.py` joins those lines with rocprofv3's per-launch durations.  Off by default; a
 // file, not stdout, because a prefill run issues tens of thousands of them.
 static FILE * g_gemv_log = nullptr;
 static void gemv_log_open() {
-    const char * p = getenv("LLMGINE_GEMV_LOG");
+    const char * p = getenv("GFX906_QWEN4_GEMV_LOG");
     if (!p) return;
     g_gemv_log = fopen(p, "w");
     if (!g_gemv_log) fprintf(stderr, "cannot write %s\n", p);
@@ -805,13 +805,13 @@ static inline void gemv_batch(const DT & w, const int8_t * aq, const __half * ad
     // R121: a chunk deeper than 8 runs as 8s (see g_split16).  Bit-identical by construction, as every
     // other split here is: a launch boundary does not change a row's summation order.
     // R125: the K-loop tile (R123's bench, now an arm) for the shapes whose grid it can fill.  Two
-    // launches of 16 at a depth-32 chunk, one at a depth-16 one; `LLMGINE_NO_TILE` restores the walk.
+    // launches of 16 at a depth-32 chunk, one at a depth-16 one; `GFX906_QWEN4_NO_TILE` restores the walk.
     if constexpr (BATCH >= 16) {
         if (g_tile && g_lpr_gemv && g_nb >= 16 && w.rows >= 1024 && nblk <= 512) {
             // R126: a depth-32 chunk takes one launch of 32 tokens with one row a lane group (16 rows a
             // CTA) -- r34_tile measures that 1.2-2.0x over two launches of 16 at 32 rows on every shape
             // the arm takes, and the head unchanged.
-            // `LLMGINE_TILE16` restores R125's two launches of 16 at 32 rows a CTA.
+            // `GFX906_QWEN4_TILE16` restores R125's two launches of 16 at 32 rows a CTA.
             const bool use32 = BATCH >= 32 && g_tile32;
             if (use32) {
                 gemv_note(w, 32);
@@ -853,7 +853,7 @@ static inline void gemv_batch(const DT & w, const int8_t * aq, const __half * ad
         // R122 tested the obvious refinement -- split only the shapes whose staged activation misses the LDS
         // (the narrow ones fit 4.6-9 KB at depth 16) -- and it *loses*: 263 tok/s at chunk 16 with the
         // blanket split, 230-234 with a per-shape threshold at every setting from 8 to 64 KB.  Depth costs
-        // the inner loop, not the LDS (see R122), so the split stays blanket; `LLMGINE_SPLIT_LDS` is kept to
+        // the inner loop, not the LDS (see R122), so the split stays blanket; `GFX906_QWEN4_SPLIT_LDS` is kept to
         // reproduce that measurement.
         if (g_split16 && (g_split_lds == 0 || (size_t)BATCH * (size_t)nblk * 36u > g_split_lds)) {
             const size_t off = (size_t)8 * (size_t)nblk;
@@ -869,7 +869,7 @@ static inline void gemv_batch(const DT & w, const int8_t * aq, const __half * ad
     if (nblk <= 512 && (size_t)BATCH * (size_t)nblk * 36u <= 65536u) {
         // R116: at depth 8 and up the 64-lane reduction is the largest term in the dense half (2.13x on
         // the head, R115), so the chunk arms take the 16-lanes-a-row walk; depth 1/2/4 keep the exact one,
-        // which is also what the decode path uses.  `LLMGINE_EXACT_GEMV` runs both arms off one binary.
+        // which is also what the decode path uses.  `GFX906_QWEN4_EXACT_GEMV` runs both arms off one binary.
         if (BATCH >= g_lpr_min) {
             gemv_note(w, BATCH);
             if (g_lpr_gemv) launch_gemv_soa_lpr<BATCH, true>(w.q, w.d, aq, ad, out, w.rows, nblk, s);
@@ -1079,7 +1079,7 @@ static void pack_dev(const float * dsrc, int K, int slot, hipStream_t s) {
     __half * dd = slot ? g_ad2 : g_ad;
     launch_quant_q8(dsrc, q, dd, K / QK8_0, 1, s);
 }
-static bool g_trace_dev = getenv("LLMGINE_TRACE_DEV") != nullptr;
+static bool g_trace_dev = getenv("GFX906_QWEN4_TRACE_DEV") != nullptr;
 static void gemv_dev(const DT & w, const int8_t * aq, const __half * ad, float * out, hipStream_t s) {
     if (g_trace_dev) fprintf(stderr, "gemv_dev rows %d nblk %d @%p main=%p\n", w.rows, w.nblk,
                              __builtin_return_address(0), (void *)(size_t)0);
@@ -1150,7 +1150,7 @@ static void gather_to(const ExpPack & p, int expert, uint8_t * dst, int slot0) {
 // slot*?  Adjacent `blockIdx.y` values then share an expert, so its row slab is read once from DRAM and the
 // rest of its readers hit L2 -- the dedup a grouped kernel gets by keeping the block in registers, but with
 // no per-format kernel.  This sorts `as_g`/`as_d` in place, which is **wrong output** (a block then writes
-// another assignment's row), so it is only for `--profile`/rocprof timings: `LLMGINE_SORT_DBG=1`.
+// another assignment's row), so it is only for `--profile`/rocprof timings: `GFX906_QWEN4_SORT_DBG=1`.
 __global__ void k_sort_dbg(int2 * __restrict__ as, int A) {
     __shared__ int cnt[257];
     __shared__ int2 src[512];
@@ -1169,8 +1169,8 @@ __global__ void k_sort_dbg(int2 * __restrict__ as, int A) {
         as[pos] = src[i];
     }
 }
-static bool g_sort_dbg = getenv("LLMGINE_SORT_DBG") != nullptr;
-static bool g_moe_group = getenv("LLMGINE_NO_MOE_GROUP") == nullptr;
+static bool g_sort_dbg = getenv("GFX906_QWEN4_SORT_DBG") != nullptr;
+static bool g_moe_group = getenv("GFX906_QWEN4_NO_MOE_GROUP") == nullptr;
 
 // R129: sort assignment *indices* by arena slot (without touching the original assignment arrays, so
 // every output still lands on its own row).  One block, two passes over the assignments and a 256-bin
@@ -2091,10 +2091,10 @@ static void ffn_moe_chunk(Block & b, hipStream_t s) {
     const int * order = nullptr, * off = nullptr, * ngroups = nullptr;
     const int2 * gdesc = nullptr;
     if (g_moe_group && g_dev_ffn_ok && n >= 2) {
-        const int G = llmgine::moe_group_g;
+        const int G = gfx906_qwen4::moe_group_g;
         launch_moe_group(bs[0].d_as_a, g_moe_order, g_moe_off, g_moe_gdesc, g_moe_ng, A, NEXP, G, s);
         const int nact = A < NEXP ? A : NEXP;
-        llmgine::moe_group_ng_max = (A + (G - 1) * nact) / G;
+        gfx906_qwen4::moe_group_ng_max = (A + (G - 1) * nact) / G;
         order = g_moe_order; off = g_moe_off; gdesc = g_moe_gdesc; ngroups = g_moe_ng;
     }
     moe_union(b.ex_gate.type, arena_g[(size_t)b.il].w, bs[0].aq, bs[0].ad, bs[0].egate, bs[0].d_as_a,
@@ -2447,7 +2447,7 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
     // R120: the chunk's attention is one launch (`blockIdx.z` = the token) and the three elementwise steps
     // after it are one launch each over the same stacks -- each token writes its own `pre`/`attn_gate`/
     // `gated`/`woq` slice, so nothing collides and the arithmetic per token is unchanged.  The per-token
-    // pair is kept as the arm this is measured against (`LLMGINE_NO_ATTN_NT`), and for the batch path,
+    // pair is kept as the arm this is measured against (`GFX906_QWEN4_NO_ATTN_NT`), and for the batch path,
     // whose slots are independent sequences with their own `State` (so the per-token scratch is already
     // there, but their positions are all the same and the chunk kernel's `T0 + z` does not hold).
     if (g_prefill && g_nb > 1 && g_attn_nt) {
@@ -2683,13 +2683,13 @@ int main(int argc, char ** argv) {
     // R117: the shallow expert `down` (nblk 8) takes 8 lanes a row instead of 32, where 24 of them address
     // blocks that do not exist.  Both arms are in the KL band (1.257e-02 vs 8.997e-03 against the golden,
     // argmax 198 in both); this knob is how they are run against each other.
-    if (getenv("LLMGINE_NO_LPR8")) llmgine::iq3s_lpr8 = false;
-    if (getenv("LLMGINE_UNION_CAP")) llmgine::moe_union_cap = atoi(getenv("LLMGINE_UNION_CAP"));
-    if (getenv("LLMGINE_GROUP_BX")) llmgine::moe_group_bx = atoi(getenv("LLMGINE_GROUP_BX"));
-    if (getenv("LLMGINE_GROUP_G")) llmgine::moe_group_g = atoi(getenv("LLMGINE_GROUP_G"));
-    if (getenv("LLMGINE_GDN_RPG")) llmgine::gdn_step_rpg = atoi(getenv("LLMGINE_GDN_RPG"));
-    if (getenv("LLMGINE_GDN_LPR")) llmgine::gdn_step_lpr = atoi(getenv("LLMGINE_GDN_LPR"));
-    if (getenv("LLMGINE_GDN_NT")) llmgine::gdn_step_nt = atoi(getenv("LLMGINE_GDN_NT"));
+    if (getenv("GFX906_QWEN4_NO_LPR8")) gfx906_qwen4::iq3s_lpr8 = false;
+    if (getenv("GFX906_QWEN4_UNION_CAP")) gfx906_qwen4::moe_union_cap = atoi(getenv("GFX906_QWEN4_UNION_CAP"));
+    if (getenv("GFX906_QWEN4_GROUP_BX")) gfx906_qwen4::moe_group_bx = atoi(getenv("GFX906_QWEN4_GROUP_BX"));
+    if (getenv("GFX906_QWEN4_GROUP_G")) gfx906_qwen4::moe_group_g = atoi(getenv("GFX906_QWEN4_GROUP_G"));
+    if (getenv("GFX906_QWEN4_GDN_RPG")) gfx906_qwen4::gdn_step_rpg = atoi(getenv("GFX906_QWEN4_GDN_RPG"));
+    if (getenv("GFX906_QWEN4_GDN_LPR")) gfx906_qwen4::gdn_step_lpr = atoi(getenv("GFX906_QWEN4_GDN_LPR"));
+    if (getenv("GFX906_QWEN4_GDN_NT")) gfx906_qwen4::gdn_step_nt = atoi(getenv("GFX906_QWEN4_GDN_NT"));
     if (argc < 3) {
         printf("usage: r27_runner MODEL.gguf NGRAM.gguf [--prompt TEXT] [--ids 1,2,3] [--tokens N]\n"
                "                  [--ctx N] [--verify GOLDEN.txt] [--profile] [--temp T]\n"
@@ -2748,7 +2748,7 @@ int main(int argc, char ** argv) {
     if (!shp.open(argv[2], err, false)) { fprintf(stderr, "ngram: %s\n", err.c_str()); return 1; }
     hipStream_t s;
     HIPCHK(hipStreamCreate(&s));
-    gemv_log_open();                      // R122: LLMGINE_GEMV_LOG=<file>, joined with the profile by tools/gemv_join.py
+    gemv_log_open();                      // R122: GFX906_QWEN4_GEMV_LOG=<file>, joined with the profile by tools/gemv_join.py
     if (pin_gather) {
         // 8 slabs of the largest format (IQ3_S down is 450560 B) -- one buffer, reused, pinned
         g_pin_bytes = (size_t)KTOP * 512 * 1024;
@@ -2758,7 +2758,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (getenv("LLMGINE_CHECK_QUANT")) {
+    if (getenv("GFX906_QWEN4_CHECK_QUANT")) {
         // R32: the device quantiser against the host's, on a real activation row, byte for byte
         std::vector<float> v((size_t)NEMBD);
         for (int i = 0; i < NEMBD; ++i) v[(size_t)i] = sinf(i * 0.37f) * (0.1f + 0.003f * (i % 17));
@@ -2869,7 +2869,7 @@ int main(int argc, char ** argv) {
         // gather a miss into.  They come out of the same budget, so the total stays what fits -- residency
         // drops by KTOP experts a block, which at 128K is 216 -> 208 and is the price of the chain.
         const bool spare_ok = g_device_ffn && !trace && dump_routing.empty() && !g_margins &&
-                              !g_check_swiglu && !g_reverse_order && !getenv("LLMGINE_FFN_HOST");
+                              !g_check_swiglu && !g_reverse_order && !getenv("GFX906_QWEN4_FFN_HOST");
         const int spare = (spare_ok && nres < NEXP) ? KTOP : 0;
         if (spare) nres = std::max(0, nres - spare);
         printf("arena: %.0f MB free, %zu B a slab across the 40 blocks -> %d of %d experts per block "
@@ -2900,7 +2900,7 @@ int main(int argc, char ** argv) {
         else if (g_margins) why = "--margins reads all 256 logits";
         else if (g_check_swiglu) why = "--check-swiglu reads the gate|up rows";
         else if (g_reverse_order) why = "--order-reverse reverses the host's picks";
-        else if (getenv("LLMGINE_FFN_HOST")) why = "LLMGINE_FFN_HOST";
+        else if (getenv("GFX906_QWEN4_FFN_HOST")) why = "GFX906_QWEN4_FFN_HOST";
         g_dev_chain = g_device_ffn && why == nullptr;
         g_dev_ffn_ok = g_dev_chain && all_resident;
         g_device_mixer = g_device_ffn;                 // no residency requirement: see the declaration
@@ -2931,7 +2931,7 @@ int main(int argc, char ** argv) {
     // ---- R105: `--batch N` runs N sequences through the same chain, with the dense projections issued
     // once for all N.  It is its own loop, so the single-token path below is untouched; token 0's logits
     // are the check that the two agree.
-    if (g_nb > 1 || getenv("LLMGINE_BATCH_PATH")) {   // the env form runs the batch code with N = 1 (a bisect)
+    if (g_nb > 1 || getenv("GFX906_QWEN4_BATCH_PATH")) {   // the env form runs the batch code with N = 1 (a bisect)
         if (!g_device_ffn) { fprintf(stderr, "--batch needs --device-ffn\n"); return 2; }
         g_dev_res = true;                          // the batch path's residual handoff is device-side
         slices_init();
@@ -3065,7 +3065,7 @@ int main(int argc, char ** argv) {
         xh_b.assign((size_t)pre_n, std::vector<float>());
         std::vector<std::vector<float>> emb((size_t)pre_n);
         const auto tp0 = std::chrono::steady_clock::now();
-        const bool phase_t = getenv("LLMGINE_PHASE") != nullptr;
+        const bool phase_t = getenv("GFX906_QWEN4_PHASE") != nullptr;
         double ph_prep = 0, ph_ple = 0, ph_run = 0, ph_ple1 = 0;
         auto now_s = []() { return std::chrono::steady_clock::now(); };
         int last_n = 1;                                   // the last chunk's token count, for the head

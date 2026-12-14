@@ -31,9 +31,9 @@
 #include <cmath>
 #include <cstdio>
 #include <vector>
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct qsa_shape {
     int n_heads;        // 4    indexer.head_count
@@ -386,4 +386,4 @@ inline void launch_qsa_expand(const int * top, const int * pool_idxs, const int 
     k_qsa_expand<<<(n + 255) / 256, 256, 0, s>>>(top, pool_idxs, tail, sel, n_top, Q.kpool, Q.tail);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

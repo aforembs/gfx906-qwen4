@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate include/llmgine/unicode_class.hpp from Python's Unicode database.
+"""Generate include/gfx906-qwen4/unicode_class.hpp from Python's Unicode database.
 
 The Qwen pre-tokenizer (and every GPT-2-family one) splits text on `\\p{L}`, `\\p{M}`, `\\p{N}` and
 `\\s`, so a tokenizer needs to answer "what class is this codepoint" for the whole of Unicode, not
@@ -7,7 +7,7 @@ just ASCII.  llama.cpp generates the same tables from the same source (its scrip
 reads the UnicodeData/PropList files); doing it here from `unicodedata` keeps the data in the repo as
 a header, reviewable as a diff, with no dependency on a Unicode version we cannot see.
 
-    python3 tools/gen_unicode_class.py > include/llmgine/unicode_class.hpp
+    python3 tools/gen_unicode_class.py > include/gfx906-qwen4/unicode_class.hpp
 
 Classes: L (any letter), M (combining mark), N (any number), and the Unicode White_Space property --
 which is the `\\s` the pre-tokenizer regexes mean (JavaScript semantics), not Python's str.isspace().
@@ -75,7 +75,7 @@ def main():
         "#pragma once",
         "#include <cstdint>",
         "",
-        "namespace llmgine {",
+        "namespace gfx906_qwen4 {",
         "",
         "struct uc_range { uint32_t lo, hi; };",
         "",
@@ -101,7 +101,7 @@ def main():
         "inline bool uc_is_number(uint32_t c) { return uc_in(UC_NUMBER, UC_NUMBER_n, c); }",
         "inline bool uc_is_space(uint32_t c)  { return uc_in(UC_SPACE, UC_SPACE_n, c); }",
         "",
-        "} // namespace llmgine",
+        "} // namespace gfx906_qwen4",
         "",
     ]
     sys.stdout.write("\n".join(out))

@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 constexpr int IQ1S_GRID = 2048;
 static const uint64_t iq1s_grid_h[IQ1S_GRID] = {
@@ -352,4 +352,4 @@ static const uint64_t iq1s_grid_h[IQ1S_GRID] = {
     0x01010101010101ffull, 0x0101010101010101ull,
 };
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

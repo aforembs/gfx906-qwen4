@@ -33,10 +33,10 @@
 // 8.4 MB (ple_value) read once per token on one layer, i.e. ~60-75 us at the measured rates.
 #pragma once
 
-#include "llmgine/gguf.hpp"
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/gguf.hpp"
+#include "gfx906-qwen4/q8.hpp"
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 struct ple_shape {
     int n_heads;        // 16   (ngram_size - 1) * heads_per_ngram
@@ -128,7 +128,7 @@ __global__ void k_ple_gather(const uint8_t * __restrict__ table, const int * __r
 }
 
 // A readable version, for the reference: one row of 128 values from four 18-byte IQ4_NL blocks.
-// `ks` is the 16-entry table (llmgine::kvalues_iq4nl_h).
+// `ks` is the 16-entry table (gfx906_qwen4::kvalues_iq4nl_h).
 inline void ple_row_ref(const uint8_t * table, int64_t row, float * out, int head_dim,
                         const signed char * ks) {
     const uint8_t * p = table + (size_t)row * (size_t)(head_dim / 32 * 18);
@@ -254,4 +254,4 @@ inline void ple_row_ref_typed(uint32_t type, const uint8_t * table, int64_t row,
     else ple_row_ref(table, row, out, head_dim, ks);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

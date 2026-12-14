@@ -24,10 +24,10 @@
 // would have to extend it (PLAN 3.1 puts vision out of scope for v1).
 #pragma once
 
-#include "llmgine/q8.hpp"
+#include "gfx906-qwen4/q8.hpp"
 // Include *after* kernels/q8_gemv.hip: the device half uses WAVE and wave_sum.
 
-namespace llmgine {
+namespace gfx906_qwen4 {
 
 // out[(t*H + h)*D + i] = x[(t*H + h)*D + i] / sqrt(mean(x^2) + eps) * w[i]
 __global__ void k_head_rmsnorm(const float * __restrict__ x, const float * __restrict__ w,
@@ -192,4 +192,4 @@ inline void launch_hadamard64(float * d, int n_values, hipStream_t s) {
     k_hadamard64<<<nb, 64, 0, s>>>(d);
 }
 
-} // namespace llmgine
+} // namespace gfx906_qwen4

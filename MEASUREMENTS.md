@@ -801,7 +801,7 @@ path, attention and sampler, before any MoE.  Two things follow:
 
 ## R12 - the context switch: 64k / 128k / 256k (2026-11-28)
 
-The context size is one definition, not three: `include/llmgine/ctx.hpp` holds the
+The context size is one definition, not three: `include/gfx906-qwen4/ctx.hpp` holds the
 three profiles and the KV accounting for both models, `bench/r6_layer.hip --ctx`
 times a layer at each context's cell counts, and `tools/roofline.py --ctx` prints the
 memory plan with the same names.  Nothing in the repo may hard-code a context again.
@@ -914,7 +914,7 @@ whole context and nothing selects.
 
 P2 starts with the arena, and the arena is arithmetic plus one distribution.
 `tools/expert_plan.py` does both, from the numbers that already exist (the packs and KV
-classes of MEASUREMENTS, `include/llmgine/ctx.hpp`, `tools/roofline.py`).
+classes of MEASUREMENTS, `include/gfx906-qwen4/ctx.hpp`, `tools/roofline.py`).
 
 **What is real in it.**  The expert *ordering* comes from this machine's own profile,
 `~/Sw/Strata/terminal/data/expert-profile.bin`: STRP v1, 48 layers x 512 experts, every
@@ -1028,7 +1028,7 @@ routing pattern -- harsher than the real profile, so read those as a stress case
 
 R15's conclusion was that the expert GEMV has to decode the pack, because a Q8 repack is
 2.4x the bytes and that is 2.4x the arena and 2.4x the tier's movement.  This is that
-path: `include/llmgine/q4k.hpp` implements llama.cpp's `block_q4_K` unchanged (144 B per
+path: `include/gfx906-qwen4/q4k.hpp` implements llama.cpp's `block_q4_K` unchanged (144 B per
 256 values, 0.5625 B/value, the 12 packed 6-bit scales/mins and the nibble order from
 `ggml-quants.c`), a host reference, and a batch-1 GEMV that dots it against our Q8 SoA
 activations:
@@ -1117,7 +1117,7 @@ still available on this path.
 
 ## R17 - the arena, and a cross-check that changed a conclusion (2026-11-28)
 
-`include/llmgine/arena.hpp` is the residency bookkeeping R14's policy implies: a flat slot
+`include/gfx906-qwen4/arena.hpp` is the residency bookkeeping R14's policy implies: a flat slot
 pool, a per-layer cap, a seed from the profile's rank order, heat-based eviction, and
 counters.  It owns no memory -- the caller owns VRAM, because a cache that allocates its own
 cannot share a budget with the KV.
@@ -1238,7 +1238,7 @@ Three things fall out:
 
 P2 has been sizing itself against two assumptions carried since R2: that the experts ship as
 Q4_K, and that an expert slab is 1.62 MB.  Both can be checked now, because the model file is
-on this disk.  `include/llmgine/gguf.hpp` reads the header, the metadata the loader needs, and
+on this disk.  `include/gfx906-qwen4/gguf.hpp` reads the header, the metadata the loader needs, and
 the tensor infos (never the data section, so a 47 GB shard opens in 48 ms), and
 `bench/r10_gguf.hip` prints what it found.  The check is `tools/gguf_check.py`, which reads the
 same files with gguf-py from the local llama.cpp checkout -- the implementation that parses
@@ -2419,7 +2419,7 @@ The file's tokenizer, read out of the metadata: `tokenizer.ggml.model = gpt2` (b
 tokens (27 control + 6 user-defined), `add_bos_token = false`.
 
 ```
-./build/llmgine-tokenize -m model.gguf [-p TEXT | -f FILE | --stdin] [--ids] [--no-bos] [--timing]
+./build/gfx906-qwen4-tokenize -m model.gguf [-p TEXT | -f FILE | --stdin] [--ids] [--no-bos] [--timing]
 python3 tools/tok_diff.py                # the corpus, both tokenizers, id lists compared exactly
 ```
 
@@ -3196,8 +3196,8 @@ device (`k_repack_iq2xs_soa`, 64,000 blocks).
   re-priced here; `tools/expert_plan.py --packs` should be re-run against 142 GB/s when the arena fill
   exists.  The repack is a fill-time cost, not a per-token one.
 
-Files: `include/llmgine/iq2xs.hpp` (ABL ladder, `iq2xs_q72`, the SOA path through both kernels and their
-launchers), `include/llmgine/iq2xxs.hpp` (same ladder, so the two formats are priced arm for arm),
+Files: `include/gfx906-qwen4/iq2xs.hpp` (ABL ladder, `iq2xs_q72`, the SOA path through both kernels and their
+launchers), `include/gfx906-qwen4/iq2xxs.hpp` (same ladder, so the two formats are priced arm for arm),
 `bench/r15_iq3s.hip` (ladder, scale patterner, repack, bit-exact verification), `build/r15_iq3s.log`.
 
 ## R51 - the IQ2 kernels' "LDS bank conflicts" were a load-count illusion, and the sign cost is ALU (2026-12-02)
@@ -3254,8 +3254,8 @@ pass, three runs, best of.  The union shape again: 10 experts x 640 rows x 2560 
   runs read 240.65 us against 176.07 us after 20 s idle, with the Q2_0 arm 3.6x out -- a single post-benchmark
   run is not evidence.
 
-Files: `include/llmgine/iq2xs.hpp` (`SPLIT` sign layout, the `LDS.64` arm, the shadow fix),
-`include/llmgine/iq2xxs.hpp` (same arms so both formats stay priced arm for arm),
+Files: `include/gfx906-qwen4/iq2xs.hpp` (`SPLIT` sign layout, the `LDS.64` arm, the shadow fix),
+`include/gfx906-qwen4/iq2xxs.hpp` (same arms so both formats stay priced arm for arm),
 `kernels/q8_gemv.hip` (`build_sign_pair_table_split`), `bench/r15_iq3s.hip` (17 arms, three bit-identical
 verifications with the differing-element count printed), `build/r15_iq3s.log`.
 
@@ -3471,9 +3471,9 @@ not gated, and its selection's exactness is still the open item.
   Qwen4 is the model the arena was designed for, and R31's 0.868 hit anchor came from a 24576-pair
   trace, so Qwen4 needs its own trace before the hit rate is quoted.
 
-Files: `include/llmgine/ctx.hpp` (`MODEL_QWEN4`), `bench/r6_layer.hip` (`--qwen4`, the gate rows in
+Files: `include/gfx906-qwen4/ctx.hpp` (`MODEL_QWEN4`), `bench/r6_layer.hip` (`--qwen4`, the gate rows in
 the qkv phase, the IQ3_S/Q4_K arms and their CPU references, the `--ctx` table's attention arm),
-`include/llmgine/q4k.hpp` (the packer fix), `bench/r8_q4k.hip` (now calls the shared packer),
+`include/gfx906-qwen4/q4k.hpp` (the packer fix), `bench/r8_q4k.hip` (now calls the shared packer),
 `tools/roofline.py` (the Qwen4 row, Inkling removed, `hit_rate` on R31's coverage curve and
 parameterised by the pair count, `--ctx 1m`), `build/r6_layer_qwen4.log` (the five runs),
 `build/r6_layer_qwen38_256k.log`.  R53 supersedes this record's Q4_K phase and its projection.
@@ -3533,7 +3533,7 @@ picks 16 / 32 / 64 from `nblk` alone, the way `launch_gemv_soa_any` does.
   kernel just fixed.  They are not this model's path any more, so they stay on the list rather than in this round
   -- but `k_gemv_moe_union_q20`, `_iq4nl`, `_iq2xxs` and `_iq2xs` all want the same two templates.
 
-Files: `include/llmgine/q4k.hpp` (`k_gemv_moe_union_q4k_narrow`, `q4k_union_lpr_for`,
+Files: `include/gfx906-qwen4/q4k.hpp` (`k_gemv_moe_union_q4k_narrow`, `q4k_union_lpr_for`,
 `launch_gemv_moe_union_q4k_any`), `bench/r6_layer.hip` (`experts dn q4k` now uses `_any`,
 `experts dn q4k64` kept as the reference arm, the interleaved comparison and the second smoke check),
 `build/r6_layer_qwen4_r53.log`.
@@ -3544,7 +3544,7 @@ P3's largest gap, and the last phase of a Qwen4 token that had no kernel.  Thirt
 forty trunk layers are gated delta-net, not attention: a 128x128 fp32 state per value head (32 of
 them), updated once per token.  The recurrence is llama.cpp's
 `ggml_compute_forward_gated_delta_net` (src/ggml-cpu/ops.cpp), which `qwen4exp.cpp`'s
-`build_layer_attn_linear` lowers to, and the whole point of this round is that `include/llmgine/gdn.hpp`
+`build_layer_attn_linear` lowers to, and the whole point of this round is that `include/gfx906-qwen4/gdn.hpp`
 agrees with it.
 
 ```
@@ -3644,7 +3644,7 @@ which is luck -- the GDN class is 24 us more expensive per layer and there are 3
   48-head state; Qwen4 has 32 heads of 128x128).  Corrected.
 * **A state smaller than L2 is a trap for per-layer benches**: 30 states must be cycled to see HBM.
 
-Files: `include/llmgine/gdn.hpp` (`gdn_shape`, four CPU references, `k_gdn_conv_silu`,
+Files: `include/gfx906-qwen4/gdn.hpp` (`gdn_shape`, four CPU references, `k_gdn_conv_silu`,
 `k_gdn_qk_norm`, `k_gdn_gate_beta`, `k_gdn_step`, `k_gdn_norm_gate`, `launch_gdn_step_layer`),
 `bench/r23_gdn.hip` (the checks, the ablation ladder with its dead-store twin, the 30-state cold walk
 and the rows/block sweep), `bench/r6_layer.hip` (the GDN-class phase block and the two-class
@@ -3711,7 +3711,7 @@ every step**, selected or not.  At 64k / 256k / 1M that is 4.2 / 16.8 / 67 MB pe
 * **The indexer is the third P3 item to land** (after the GDN step, R54), and the last phase of a
   Qwen4 token that had no kernel.  What remains of P3 is the PLE read.
 
-Files: `include/llmgine/qsa.hpp` (`qsa_shape`, the three references, `k_qsa_score`, the four-kernel
+Files: `include/gfx906-qwen4/qsa.hpp` (`qsa_shape`, the three references, `k_qsa_score`, the four-kernel
 top-k with its `qsa_topk_state`, `k_qsa_expand`), `bench/r24_qsa.hip` (the checks, the host
 simulation of the selection, the three-size sweep), `Makefile`, `build/r24_qsa.log`.
 
@@ -3791,7 +3791,7 @@ context.
   phases of 2-24%; this one is 0.45% and its interesting number is a tiering decision (RAM, not SSD)
   rather than a kernel.
 
-Files: `include/llmgine/ple.hpp` (`ple_shape` with the file's own keys, `ple_index_ref`, `k_ple_index`,
+Files: `include/gfx906-qwen4/ple.hpp` (`ple_shape` with the file's own keys, `ple_index_ref`, `k_ple_index`,
 `k_ple_gather`, `ple_row_ref`), `bench/r25_ple.hip` (the hash check including the EOS cut, the
 bit-exact gather, the table-size and batch-size sweeps), `Makefile`, `build/r25_ple.log`.
 
@@ -3862,7 +3862,7 @@ is duplicated:
   prefill), the arena driven by these kernels, and the KL gate -- which needs a reference forward this
   repo does not have.  Every number above is a phase; no number above is a token the engine has produced.
 
-Files: `include/llmgine/qsa.hpp` (`qsa_topk_state` reduced to six fields, `k_qsa_max`, `k_qsa_hist`,
+Files: `include/gfx906-qwen4/qsa.hpp` (`qsa_topk_state` reduced to six fields, `k_qsa_max`, `k_qsa_hist`,
 `k_qsa_thresh`, `k_qsa_emit_above`, `k_qsa_emit_bin`, the six-launch `launch_qsa_topk`),
 `bench/r24_qsa.hip` (the tie-group-aware check), `build/r24_qsa.log`.
 
@@ -4122,7 +4122,7 @@ R58-R60 verified layer 0 end to end, and layer 0 is a **GDN** layer -- 30 of the
 ten (blocks 3, 7, ..., 39) are full attention: the same mixer and ffn, but q/k/v instead of the delta
 rule, a per-head RMSNorm with a gamma, a **partial rotary embedding**, and the QSA indexer in front of
 the gathered attention.  Two of those are kernels this repo did not have, and they are now in
-`include/llmgine/attn.hpp` with references and a second golden behind them:
+`include/gfx906-qwen4/attn.hpp` with references and a second golden behind them:
 
 ```
 LLAMA_DEBUG_N=8192 LLAMA_DEBUG_PREC=1 LLAMA_DEBUG_FILTER='.*-3$' \
@@ -4300,7 +4300,7 @@ recurrent path has no such floor, so the two arms agreeing at 1e-6 is a measurem
 
 ### A layer entry point cannot be checked after it runs
 
-`include/llmgine/gdn.hpp` has `launch_gdn_step_layer`, the whole step as a layer issues it, and this rung
+`include/gfx906-qwen4/gdn.hpp` has `launch_gdn_step_layer`, the whole step as a layer issues it, and this rung
 was written to call it.  It cannot be: that function L2-normalises q and k **in place in the conv
 output**, so `conv_output_silu` read after it is unit-norm -- the first version reported 0.9666 against
 0.2640 in every value below index 4096 and looked like a conv bug.  The rung therefore issues the five
@@ -4744,7 +4744,7 @@ is where this UD-Q3_K_XL stops shipping **IQ3_S** gate|up packs and starts shipp
 (blk.0..23 IQ3_S, blk.24..39 IQ4_XS) -- so `launch_gemv_moe_union_iq3s` was decoding 136-byte blocks as
 110-byte ones, the union's slot stride walked off the slab, and the result was NaN in 2048 of 2048 values.
 R52 measured "IQ3_S gate|up at 245 GB/s" on the layers it happened to touch and reported it as the model's
-number; it is half the model's.  `include/llmgine/iq.hpp` now has `k_gemv_moe_union_iq4xs` (the same
+number; it is half the model's.  `include/gfx906-qwen4/iq.hpp` now has `k_gemv_moe_union_iq4xs` (the same
 16-entry table and `dot32_iq4nl_perm` decode, with the 6-bit sub-scale per 32 values that IQ4_XS uses
 instead of an fp16), checked against `dot_iq4xs_q8_ref` over the file's own bytes at **5.6e-09** on 8
 experts x 4 rows -- and a `moe_gate_up` dispatcher that picks the kernel from the tensor's type, so the
@@ -4941,7 +4941,7 @@ leaving a slot unwritten -- which the sorted comparison reports as hundreds of d
   be an atomicMax/atomicExch pair (flaky, 0/256/512 on successive runs), and a
   (value, index) pair cannot travel through the butterfly - reduce the value, then
   the index, with `xor_bcast_int` and never an int smuggled through a float.
-* The context size has one home: `include/llmgine/ctx.hpp` (64k / 128k / 256k, the KV
+* The context size has one home: `include/gfx906-qwen4/ctx.hpp` (64k / 128k / 256k, the KV
   per cell, the per-step working set, the resident set).  `r6_layer --ctx` and
   `tools/roofline.py --ctx` both take those names.  Do not hard-code a context
   anywhere else (R12).
@@ -4979,7 +4979,7 @@ leaving a slot unwritten -- which the sorted comparison reports as hundreds of d
   against Qwen's ~3.5 bits, i.e. 2.4x the bytes, which is 2.4x the arena's slots and 2.4x
   the movement: 6672 slots at 0.86 hit become ~2000 at ~0.70, and 17 ms/token becomes 41.
   IQ2/IQ3/IQ4 decode in the MoE kernels is a prerequisite for P2, not an optimization.
-* The expert weights stay in their pack: `include/llmgine/q4k.hpp` reads `block_q4_K` in
+* The expert weights stay in their pack: `include/gfx906-qwen4/q4k.hpp` reads `block_q4_K` in
   place and matches the llama.cpp layout's reference to 2.3e-07 (R16).  A Q8 repack costs
   10% less GEMV time and 2.4x the bytes, and the tier is byte-bound, not GEMV-bound -- so
   the decode wins where it counts (movement 41 -> 17 ms/token, slots x1.8).
@@ -5003,7 +5003,7 @@ leaving a slot unwritten -- which the sorted comparison reports as hundreds of d
   (0.638 against 0.558), so "profile only" is the wrong reading of R14's ranking.
 * **Ablate before optimizing.**  `k_gemv_q8s_batch_v7` takes a diagnostic
   template parameter (reduction / LDS / weight loads off, compile time, behind
-  `-DLLMGINE_ABLATION` which only `bench/r3_focus.hip` sets).  Five of the six
+  `-DGFX906_QWEN4_ABLATION` which only `bench/r3_focus.hip` sets).  Five of the six
   kernel variants written after R7 were refuted by it or by a timing (R8, R9);
   every "the kernel is X-bound" claim in this file is worth less than one
   ablation run.
@@ -5034,7 +5034,7 @@ leaving a slot unwritten -- which the sorted comparison reports as hundreds of d
   `expert_used_count` and `expert_feed_forward_length` are the keys that answer the geometry
   question, and `tools/gguf_check.py` prints the tensor shapes.
 * **Q4_K is a dead end for this model**: no arm at K=640 (256-value super-blocks), it spills at
-  3 slots, and the IQ decode beats it on its own byte count.  `include/llmgine/q4k.hpp` stays as
+  3 slots, and the IQ decode beats it on its own byte count.  `include/gfx906-qwen4/q4k.hpp` stays as
   the counter-example and as the format Mini's own pack uses.
 * **A byte-indexed table beats hand expansion, and it is the cheapest decode on this card**
   (R23): 256 dwords in LDS, one read plus one `sdot4` per 4 values, and no correction term even
@@ -5627,7 +5627,7 @@ with a GPU "page not present" fault before rung 16 prints.  The failures divide 
   top-8 is a knife edge on it.  Two honest options: a native-format GEMV per type, or keep the repack
   and add R62's second check (host decode of the engine's own bytes) so the tolerance stops lying.
 * **rung 16** cannot dispatch at all -- `moe_gate_up` knows IQ3_S and IQ4_XS, the file needs IQ2_XXS,
-  IQ1_M, IQ2_XS, IQ2_S and IQ3_XXS as well.  Unions exist for all of them in `include/llmgine/` except
+  IQ1_M, IQ2_XS, IQ2_S and IQ3_XXS as well.  Unions exist for all of them in `include/gfx906-qwen4/` except
   **IQ1_M**, which is blk.1's gate|up (2 x 58.7 MB) and has no kernel anywhere in the repo.
 
 **Rules this round adds.**
@@ -5648,7 +5648,7 @@ with a GPU "page not present" fault before rung 16 prints.  The failures divide 
 
 Done, verified against the new file:
 
-* **the Q8_0 gather** (`include/llmgine/ple.hpp`: `k_ple_gather_q8`, `ple_row_ref_q8`, `ple_row_ref_bytes`,
+* **the Q8_0 gather** (`include/gfx906-qwen4/ple.hpp`: `k_ple_gather_q8`, `ple_row_ref_q8`, `ple_row_ref_bytes`,
   `launch_ple_gather_typed`).  rung 1 is now **0.00e+00 against the dump** -- bit-exact, the same as the
   IQ4_NL arm was on the previous file.  16 rows x 136 B = 2176 B a token.
 * **the expert dispatch** (`moe_union` + `moe_dot_ref` + `moe_block_bytes` in `bench/r26_forward.hip`,
@@ -5807,7 +5807,7 @@ the reference's, not the engine's.
 ## R76 - the cell's rotation in the kernels: the KL is through the P1 gate (2026-12-08)
 
 R75 decided the cell and priced it on the host; this puts it in the engine.  `k_hadamard64`
-(`include/llmgine/attn.hpp`) rotates K and V by the 64-value orthonormal Walsh-Hadamard at the write,
+(`include/gfx906-qwen4/attn.hpp`) rotates K and V by the 64-value orthonormal Walsh-Hadamard at the write,
 rotates q the same way (the dot is invariant, so it is the same attention in another basis) and rotates
 the attention output back, since H = H^-1.  Three paths already in the harness do this: rung 23's real
 ten-cell cache, rung 26's inline decode loop, and `attn_layer` (rungs 30/31/34) -- plus rung 23's host
@@ -5877,7 +5877,7 @@ takes `-m` and compares as before.
 **The kernel.**  Every GEMV here reads a Q8_0 SoA activation row, and until now every caller packed it
 on the *host* -- fine for a rung (the activation is already in a `std::vector<float>`), wrong for an
 engine, where `mixed` is made by a kernel, read by five GEMVs, and a host round trip costs a stream
-sync for 8 kB.  `include/llmgine/quant.hpp` is `pack_q8_soa_row` as a kernel (one block per token,
+sync for 8 kB.  `include/gfx906-qwen4/quant.hpp` is `pack_q8_soa_row` as a kernel (one block per token,
 `threads/64` waves, two lanes per block: the same shape as `k_rmsnorm_q8_block` minus the norm).
 Verified **byte for byte** against the host function on a real row: *0/2048 bytes, 0/64 scales*.
 It is also 9 fewer round trips a block: the runner below would not fit its own budget without it.
@@ -6041,7 +6041,7 @@ is inside our own router repack error (3.4e-3 relative, R74), so running the rou
 `vec_dot_type` has no quantised dot for F32 at all -- should move the pick noise from 3e-2 to ~1e-5
 and take the KL with it.  It is measured now, and it does not.
 
-`include/llmgine/f32.hpp` is that GEMV (one wave per row, float4 pieces, `wave_sum`), the runner stages
+`include/gfx906-qwen4/f32.hpp` is that GEMV (one wave per row, float4 pieces, `wave_sum`), the runner stages
 `ffn_gate_inp` a second time **untouched** (2 MB a block, 80 MB a token) and `--router-f32` selects it.
 
 | | router logits, eps | whole model KL | max abs dlogit |
@@ -6219,7 +6219,7 @@ atomics arrived.  Measured on the harness's own golden (rung 35, 960 pools, 512 
 window is not `max/65536` but `(max - thr1)/256` -- 2.93e-02 at this geometry, still hundreds of
 candidates at a dense cut.  Resolution is not what the last step needs; *ranking* is.
 
-**The fix** (`include/llmgine/qsa.hpp`): the emit no longer writes the bin, it *collects* it (one pass,
+**The fix** (`include/gfx906-qwen4/qsa.hpp`): the emit no longer writes the bin, it *collects* it (one pass,
 merged with the above-set emit, so the launch count does not move); a seventh launch then gives each
 collected candidate its exact rank inside the bin and writes it at `n_above + rank`.  The comparison key
 is `(float bits << 32) | ~index`, which orders a non-negative score descending and, inside an exact tie,
@@ -6313,7 +6313,7 @@ left alone.
   Any number computed from the *dispatched* block count is then wrong by 2x; the bench prints both.
 
 **Where the routed stage's 10.5 ms goes** (a temporary instrumented build: host wall clock around each
-part, gated by `LLMGINE_ROUTED=1`, since removed; the stage was 11.9 ms with the instrumentation's own
+part, gated by `GFX906_QWEN4_ROUTED=1`, since removed; the stage was 11.9 ms with the instrumentation's own
 syncs against 10.5 without them, so read these as +/-1 ms):
 
 | part | ms a token | of which GPU |
@@ -7273,7 +7273,7 @@ static void hybrid_gather(Block & b, hipStream_t s) {
 
 `g_dev_chain` (the chain, one sync a block) is now separate from `g_dev_ffn_ok` (all resident, *no* sync);
 everything that reads the picks on the host (`--trace`, `--dump-routing`, `--margins`, `--check-swiglu`,
-`--order-reverse`, `LLMGINE_FFN_HOST`) still forces the host path, and the setup says which is on:
+`--order-reverse`, `GFX906_QWEN4_FFN_HOST`) still forces the host path, and the setup says which is on:
 
 ```
 device ffn: on with hybrid residency -- one sync a block, misses gathered into spare slots, no host arithmetic
@@ -7464,7 +7464,7 @@ where the arena is scarcest, which is the opposite of where it is worth most.
 **Host-side arithmetic kept where the harness owns it**: the q Hadamard and Q8 pack, the output gate's
 `expf`, the PLE insert and its conv, the token history push, and the head's 256-value tail (host `silu`, not
 `launch_hc_tail`, R83's rule) all stay per token and on the host -- the batch moves launches, not arithmetic.
-`LLMGINE_BATCH_PATH=1` runs N=1 through the batch code: it is 63.8 tok/s (vs 64.6 for the single path, the
+`GFX906_QWEN4_BATCH_PATH=1` runs N=1 through the batch code: it is 63.8 tok/s (vs 64.6 for the single path, the
 per-token syncs the batched attention half does not need) and exists so that "the batch path is not a second
 arithmetic" can be checked at any time by comparing dumps.
 
@@ -7727,7 +7727,7 @@ does on this machine with the same weights, and the answer is a clean split of t
 today, `/home/andrzej/Sw/llama.cpp` build 12994 (ROCm/HIP, gfx906), the same GGUF pair (34.73 GiB, 3.06 bpw,
 `-ngl 99`, which offloads all 40 repeating layers plus the output layer), against this engine:
 
-| same file, same GPU (Radeon Pro VII, 16 GB) | llama.cpp | llmgine |
+| same file, same GPU (Radeon Pro VII, 16 GB) | llama.cpp | gfx906-qwen4 |
 | --- | --- | --- |
 | prefill, 512-token prompt | **890 tok/s** | 81 (chunk 4) / 62 (sequential) |
 | prefill, 235-token prompt | ~890 | 81 / 62 |
@@ -7805,7 +7805,7 @@ batched stage will meet:
    row it ever holds -- while a packed `mixed` row is NEMBD bytes, so the batch pack wrote token 1's row
    *inside* token 0's slice and the per-token chain (which reads `g_aq` per token) addressed the wrong 2048
    bytes.  **Token 0 agreed to the bit, which is why the stage dumps at the first call all matched** and only
-   the fourth-level probe (a per-call `xout` dump, which is R105's `LLMGINE_RES_DIGEST` in another guise)
+   the fourth-level probe (a per-call `xout` dump, which is R105's `GFX906_QWEN4_RES_DIGEST` in another guise)
    showed call 1 already differing.  This is R105's layout rule sharpened: *a per-token consumer of a stacked
    pack must address the stack by the pack's row length, not by its own slice base.*
 
@@ -7964,7 +7964,7 @@ stack* address.  An array parameter in a `__global__` signature decays to a poin
 the launcher's stack array of pointers.  Passing a `GemvJobs<NJOB>` struct by value fixes it (the bytes go into
 the kernel's parameter space, which is what was intended).
 
-**Measured paired** (alternating arms, same binary, `LLMGINE_NO_MULTI` to fall back to one launch a job):
+**Measured paired** (alternating arms, same binary, `GFX906_QWEN4_NO_MULTI` to fall back to one launch a job):
 
 | | merged | per-job | delta |
 | --- | --- | --- | --- |
@@ -8113,7 +8113,7 @@ values change by 1.  Measured, `--verify build/golden_qwen4_head10.txt`:
 | --- | --- | --- |
 | R115, every arm | 9.717e-03 | 198 |
 | R116, single / batch 2 / batch 4 / chunk 4 | **8.997e-03** | 198 |
-| R116, chunk 8/16, exact GEMV (`LLMGINE_EXACT_GEMV=1`) | **8.997e-03** | 198 |
+| R116, chunk 8/16, exact GEMV (`GFX906_QWEN4_EXACT_GEMV=1`) | **8.997e-03** | 198 |
 | R116, chunk 8/16, depth GEMV (the shipped arms) | **7.762e-03** | 198 |
 | the harness itself (r26_forward's own path) | 9.127e-03 | -- |
 
@@ -8123,7 +8123,7 @@ tree is closer to llama.cpp's own tiling (their mul_mat_vec_q gives a row 2-4 wa
 than a 64-lane tree is, so the arm is nearer the thing the golden was made from.  The band R83 established is
 9.7e-03 to 1.6e-02; 7.762e-03 is below it and closer to zero error, which is the direction that is safe.
 
-**The depth arm is not bit-identical, and this is what that costs.**  `LLMGINE_EXACT_GEMV=1` restores the
+**The depth arm is not bit-identical, and this is what that costs.**  `GFX906_QWEN4_EXACT_GEMV=1` restores the
 64-lane arms, and with it chunked prefill is **bit-identical to the sequential run at chunks 4, 8 and 16**
 (4 of 4 decode positions, 248320 logits each).  With the depth arm on it is not: a projection's own output
 differs by 5e-4 max abs (r33_depth's table), and by the time that has gone through the recurrent half the 248k
@@ -8131,11 +8131,11 @@ logits differ by **rms 0.54, max 4.3** on a 26-token prompt -- the same argmax, 
 against the golden, but not the same logits.  The model quantises at every stage (int8 packs, int8 KV cells), so
 a 1e-7 reassociation reaches 1e-3 of the *top* logits and much more in the tail; the head has 248k of them and
 the tail is most of them.  R68's rule stands: the KL and the argmax are the gate, and both hold.  What is lost
-is the ability to bisect a *chunk* run against a *sequential* run byte for byte; `LLMGINE_EXACT_GEMV=1` keeps
+is the ability to bisect a *chunk* run against a *sequential* run byte for byte; `GFX906_QWEN4_EXACT_GEMV=1` keeps
 that tool, at 181 -> 160 tok/s on the 235-token prompt.
 
 **Depth re-priced, again, with the two arms that were still untested.**  `bench/r33_depth` grew a `ksplit2`
-family (depth 16 over half the row, 18 KB staged, 3 blocks a CU) and the engine grew `LLMGINE_LPR_MIN`:
+family (depth 16 over half the row, 18 KB staged, 3 blocks a CU) and the engine grew `GFX906_QWEN4_LPR_MIN`:
 
 | arm, `${M}x8192`-shaped head 248320x2048 | B=8 | B=12 | B=16 | B=24 |
 | --- | --- | --- | --- | --- |
@@ -8146,12 +8146,12 @@ family (depth 16 over half the row, 18 KB staged, 3 blocks a CU) and the engine 
 Split-K is worse at every depth: the staged activation was never the binding cost, the extra partial pass and
 the reduce are.  The other end of the same constraint is the 8192-wide shapes (`mixdown 260x8192`, nblk 256):
 there **only depth 4 fits at all** (8 x 256 x 36 B is 72 KB), and at depth 4 the exact 512-thread arm is 2.9 us
-a token against the depth arm's 5.9 -- which is why the engine splits those rows 4+4 and why `LLMGINE_LPR_MIN`
+a token against the depth arm's 5.9 -- which is why the engine splits those rows 4+4 and why `GFX906_QWEN4_LPR_MIN`
 ships at 8.  And the depth *table* says B=16 beats B=8 on every one of the five shapes while the *engine*
 says chunk 16 is 152 tok/s against chunk 8's 181 -- because the table measures the 2048-wide shapes that end in
 one pass, and the engine also has the 8192-wide ones (which cap at depth 4 at 36 KB a launch) and the unions
 and the GDN, none of which get any shorter with a longer chunk.  A longer chunk is only cheaper in the part of
-the profile that scales with the weights, and that part is now 33% of it.  `LLMGINE_LPR_MIN` at 4 and 2 measured
+the profile that scales with the weights, and that part is now 33% of it.  `GFX906_QWEN4_LPR_MIN` at 4 and 2 measured
 175 and 175: below 8 the staged activation already fits LDS three blocks a CU, which is exactly what the deep
 arm needs to beat the exact one, so 8 ships.
 
@@ -8202,7 +8202,7 @@ every lane has a block, the reduction is three steps, and the wave covers 32 row
 The KL moved and it is worth being exact about why: the eight values of a row are now summed by a three-step
 tree instead of a five-step tree with 24 zeros in it.  Same terms, different grouping -- so this is a
 reassociation like R116's, not a bug.  It lands the model *inside* R83's band (9.7e-03 to 1.6e-02) rather than
-below it, and `LLMGINE_NO_LPR8` restores the old grouping (8.997e-03, 190-191 tok/s), which is how the two arms
+below it, and `GFX906_QWEN4_NO_LPR8` restores the old grouping (8.997e-03, 190-191 tok/s), which is how the two arms
 are run against each other.  `r26_forward`'s 545 rungs -- which include the IQ3_XXS expert goldens -- pass on
 both, and `make smoke` is ok.
 
@@ -8216,7 +8216,7 @@ both, and `make smoke` is ok.
 | GPU time a prompt token | 5.41 ms | **4.97 ms** |
 
 `--verify` argmax 198 on every arm; chunked prefill **bit-identical to the sequential run at chunks 4, 8 and
-16** with `LLMGINE_EXACT_GEMV=1` (the `wo` batch is exact under that arm too: the deep kernel's per-row walk
+16** with `GFX906_QWEN4_EXACT_GEMV=1` (the `wo` batch is exact under that arm too: the deep kernel's per-row walk
 and reduction do not depend on depth); `make smoke` ok; `r26_forward` 545 rungs, 0 failed.
 
 **Three things that were measured and did not work.**
@@ -8226,7 +8226,7 @@ and reduction do not depend on depth); `make smoke` ok; `r26_forward` 545 rungs,
    *contiguous* `nblk/KSPLIT`-block slice (so the LDS falls with the split, 9 KB at 8 splits) and
    `gemv_split_for` picks the largest split that fits 3 blocks a CU.  It is **slower**: 186-187 tok/s against
    192-193, with the KL at 1.275e-02.  The partial pass and the reduce cost more than the lost occupancy, and
-   the shape is latency-bound rather than block-bound.  Left in the tree behind `LLMGINE_HC_SPLIT`.
+   the shape is latency-bound rather than block-bound.  Left in the tree behind `GFX906_QWEN4_HC_SPLIT`.
 2. **`#pragma unroll 2` on the block walk.**  The textbook fix for the same 33-block shape (two independent
    load pairs in flight instead of one): **182-183 tok/s**, i.e. 5% *slower overall*, because the register
    pressure of the second iteration costs the large shapes more than it gives the small one.  Reverted, with
@@ -8281,11 +8281,11 @@ launch's output bit for bit -- `--dump-logits` on the exact arms says identical 
 | other (norms, ropes, Hadamards) | 0.34 ms, 86.3 launches | **0.10 ms, 25.5 launches** |
 
 `--verify` argmax 198 on every arm (KL 1.257e-02 single/batch, 9.574e-03 chunk 8/16, all unchanged from R117);
-chunked prefill **bit-identical to the sequential run at chunks 4, 8 and 16** with `LLMGINE_EXACT_GEMV=1`;
+chunked prefill **bit-identical to the sequential run at chunks 4, 8 and 16** with `GFX906_QWEN4_EXACT_GEMV=1`;
 `make smoke` ok; `r26_forward` 545 rungs, 0 failed.
 
 **A note on decode, and on reading 1-2%.**  During this entry the same decode binary measured 72.8, then
-71.0-71.5 over ten runs, then 74.2-74.5 after a cooldown, with `LLMGINE_NO_LPR8` and the default agreeing to
+71.0-71.5 over ten runs, then 74.2-74.5 after a cooldown, with `GFX906_QWEN4_NO_LPR8` and the default agreeing to
 within noise in an interleaved A/B.  Nothing in the decode path (the single-token `attn_block`) was touched.
 The box drifts by ~3% over hours of 100% GPU, so a 1-2% decode claim from one run is not a measurement; the
 numbers above are medians of 3 after an idle minute.
@@ -8306,7 +8306,7 @@ Two corrections to R117 and one accounting that answers the question the last th
 **Correction 1: R117's split-K arm never ran on the shapes it was written for.**  `gemv_split_for` broke out
 of its k loop as soon as one split did not fit the LDS, which is backwards: the LDS *falls* as the split grows
 (each split stages `nblk/k` blocks).  For the 260-row x 8192 shapes (BATCH 8, nblk 256) k = 2 needs 36.9 KB,
-the loop stopped there, and `best` stayed 0 -- so the `LLMGINE_HC_SPLIT` arm measured in R117 was the router's
+the loop stopped there, and `best` stayed 0 -- so the `GFX906_QWEN4_HC_SPLIT` arm measured in R117 was the router's
 (nblk 64, k = 16), not the hyper-connection's.  The loop now `continue`s past splits that do not fit, and with
 the split actually running the answer is a **wash**: 219 vs 218 tok/s interleaved, with a *better* KL
 (7.795e-03 against 9.574e-03) because the partial sums are added in split order.  The shape is not
@@ -8338,7 +8338,7 @@ it also briefly asserted the opposite.  Both are wrong for the same reason: it i
 
 That does not change what this engine should do, because its own three terms are measured:
 
-| llmgine, chunk 8, per prompt token | bytes | ms |
+| gfx906-qwen4, chunk 8, per prompt token | bytes | ms |
 | --- | --- | --- |
 | dense | 249 MB (depth 8) | 1.61 |
 | experts | 393 MB (no grouping) | 1.36 |
@@ -8383,7 +8383,7 @@ Projection at the current kernel quality: item 1 at chunk 32 -> 4.62 - 0.5 = 4.1
 3.6 (270); + item 2 -> 2.5 (390); the same three at chunk 128 -> ~1.9 (510).  llama.cpp's 900 needs chunk 512
 *and* grouping *and* the dense rewrite -- i.e. its structure end to end, not a faster version of this one.
 
-**Landed here:** the split-K loop fix (above; behind `LLMGINE_HC_SPLIT`, a wash on time and better on KL) and
+**Landed here:** the split-K loop fix (above; behind `GFX906_QWEN4_HC_SPLIT`, a wash on time and better on KL) and
 the residual handoff as one contiguous copy a block instead of eight a token (44.6 copies a token -> ~6; no
 measurable change, kept because it deletes launches from a floor-bound part of the token).
 
@@ -8410,7 +8410,7 @@ a chunk's tokens share the block's `State`, so `S.pacc` would be one buffer for 
 per-token scratch (`NQH*16` and `NQH*16*QD` a token, 260 KB, only allocated when `g_nb > 1`).
 
 Two knobs keep the arms separable, and both are how the numbers below were paired:
-`LLMGINE_NO_ATTN_NT` issues the per-token attention pair, `LLMGINE_NO_STACK_ATTN` the per-token
+`GFX906_QWEN4_NO_ATTN_NT` issues the per-token attention pair, `GFX906_QWEN4_NO_STACK_ATTN` the per-token
 Hadamard/gate/pack (both = the pre-R120 code).  The stack half also applies to the batch path (`g_nb` tokens
 of *independent* sequences), where it is neutral -- its positions are all the same, so it has nothing to
 gain -- and bit-identical.
@@ -8469,7 +8469,7 @@ a measured question any more.
 **Verification.**  `--verify build/golden_qwen4_head10.txt`: single, `--batch 2`, `--batch 4`, chunk 2/4 ->
 **KL 1.257e-02**, chunk 8/16 -> **9.574e-03**, argmax 198 everywhere -- R117/R118's numbers to the digit.
 Chunked prefill **bit-identical** to the sequential run at chunks 4, 8 and 16 (4 of 4 decode positions,
-248320 logits each) with `LLMGINE_EXACT_GEMV=1`, and the two arms are bit-identical to each other with the
+248320 logits each) with `GFX906_QWEN4_EXACT_GEMV=1`, and the two arms are bit-identical to each other with the
 *shipped* depth arm as well (6 of 6 positions, `cmp` on the dumps), so this is a launch change with no
 arithmetic in it.  `make smoke` ok; `r26_forward` **545 rungs, 0 failed**.  Decode N=1 at 4K 71.8-72.2
 (untouched: `g_nb == 1` takes the per-token branch); `--batch 2` 111.6-115.4 against 110.8-112.2,
@@ -8505,7 +8505,7 @@ the shapes that end in one pass at 240 blocks.
 
 **The fix is a policy, not a kernel**: past depth 8, `gemv_batch<BATCH>` and `gemv_multi<NJOB>` split into 8s
 (`gemv_batch<16>` = 8 + 8, `<32>` = 4 x 8) even when the LDS would hold the deeper launch.  A launch boundary
-does not change a row's summation order, so this is bit-identical by construction, and `LLMGINE_NO_SPLIT16`
+does not change a row's summation order, so this is bit-identical by construction, and `GFX906_QWEN4_NO_SPLIT16`
 restores the single launch, which is the arm measured here.  `--prefill-chunk` also takes **32** now
 (`gemv_batch<32>`), which is the depth R119's expert grouping wants.
 
@@ -8523,7 +8523,7 @@ not the dense half, which is now amortised either way.
 **Verification.**  `--verify build/golden_qwen4_head10.txt`: single, chunk 2/4 -> **KL 1.257e-02**, chunk
 8/16/32 -> **9.574e-03**, argmax 198 -- R117's numbers to the digit, with chunk 32 added.  Chunked prefill
 **bit-identical** (`cmp` on `--dump-logits`, 4 of 4 decode positions, 248320 logits each) to the sequential
-run at chunks 16 and 32 under `LLMGINE_EXACT_GEMV=1`, and split vs un-split bit-identical at both depths with
+run at chunks 16 and 32 under `GFX906_QWEN4_EXACT_GEMV=1`, and split vs un-split bit-identical at both depths with
 the *shipped* depth arm as well.  `make smoke` ok; `r26_forward` 545 rungs after the R120 rebuild.
 
 **Where it leaves the task**: 217 at the session's start -> **265-272** at 4080 tokens, all of it in the
@@ -8535,7 +8535,7 @@ chunk now exists and the union kernel is depth-free.
 
 R121 fixed the depth *policy* but the dense half is still 46% of a prompt token (1.50 of 3.25 ms) and no
 aggregate can say which shapes it is.  So the runner now logs one line per dense launch —
-`LLMGINE_GEMV_LOG=<file>` writes `rows nblk depth`, in launch order, at the point the launch is issued
+`GFX906_QWEN4_GEMV_LOG=<file>` writes `rows nblk depth`, in launch order, at the point the launch is issued
 (not per `gemv_b` call: a depth-16 call is two launches and a shape that misses the LDS splits further) —
 and `tools/gemv_join.py` zips those lines onto rocprofv3's per-dispatch durations.  12,000 of the 12,978
 launches joined at chunk 16, 240-token prompt:
@@ -8559,7 +8559,7 @@ this table is what is being read, not its last digit.
 
 **The obvious refinement is wrong.**  If the collapse R121 measured is the staged activation going past
 ~12-18 KB, then a *narrow* shape (nblk 8 or 16 fits 4.6-9 KB at depth 16) should stay one launch and halve
-its launch count at the same bytes.  `LLMGINE_SPLIT_LDS=<bytes>` makes the split per shape; at chunk 16,
+its launch count at the same bytes.  `GFX906_QWEN4_SPLIT_LDS=<bytes>` makes the split per shape; at chunk 16,
 240-token prompt, interleaved:
 
 | split only past ... | 4 KB (blanket, shipped) | 8 KB | 16 KB | 36 KB | 64 KB |
@@ -8579,7 +8579,7 @@ one row and one token a lane.  That is the case for a different decomposition (a
 which is what Citron's `qwen4_dense_wmma` does on the same model), and it is *not* the case for a deeper
 launch.  R115's 0.6-0.9 ms floor for the dense half stands, and the reason is now measured from both sides.
 
-**What did land**: the 260-row x 8192 shapes take R117's K-split by default (`LLMGINE_NO_HC_SPLIT` restores
+**What did land**: the 260-row x 8192 shapes take R117's K-split by default (`GFX906_QWEN4_NO_HC_SPLIT` restores
 the unsplit arm), which puts 24 blocks on the card instead of 3.  Interleaved pairs, chunk 16:
 261-263 -> **264-268** tok/s at 4080 tokens and 253-262 -> 264-268 at 240 (median +1.7%, mean +2.5%, 12 of
 12 pairs ahead).  It is gated to depth >= 4: at depth 1 (decode) the split's second launch and reduce are a
@@ -8587,7 +8587,7 @@ cost without the win, 72.1 -> 71.4 tok/s, so decode keeps the unsplit arm bit fo
 
 **Verification.**  `--verify`: single/2 -> KL 1.257e-02, 4 -> 1.143e-02, 8/16/32 -> **1.078e-02** (was
 9.574e-03; the split changes the 260-row rows' summation order, and this sits between the exact arm's
-1.257e-02 and R117's 9.574e-03), argmax 198 everywhere.  `LLMGINE_EXACT_GEMV=1` still turns both the LPR
+1.257e-02 and R117's 9.574e-03), argmax 198 everywhere.  `GFX906_QWEN4_EXACT_GEMV=1` still turns both the LPR
 and the split arm off, so the bit-identity checks are unchanged (re-run at chunks 16 and 32: 4 of 4 decode
 positions, `cmp` clean).  `make smoke` ok; `r26_forward` **545 rungs, 0 failed**; decode N=1 71.6-72.1 at
 4K; `--batch 2` 115.2-115.7 aggregate, `--batch 4` 171.3.
@@ -8645,7 +8645,7 @@ assignments name only ~162 distinct experts, so grouping would read 250 MB a tok
 writing eight per-format kernels (the estimate was 1-2 days), the cheap half of it is testable: **if the
 assignment list is sorted by slot, the blocks that share an expert are adjacent in `blockIdx.y`, so the slab
 should be read once from DRAM and the rest of its readers served by L2** -- the same dedup, with no kernel
-change at all.  `LLMGINE_SORT_DBG=1` sorts `as_g`/`as_d` in place with a one-block counting sort (25 lines,
+change at all.  `GFX906_QWEN4_SORT_DBG=1` sorts `as_g`/`as_d` in place with a one-block counting sort (25 lines,
 `k_sort_dbg`); the output is wrong (a block then writes another assignment's row), so it is a timing probe.
 Interleaved, both prompt lengths:
 
@@ -8676,7 +8676,7 @@ fusions in the per-token remainder (~154 launches a token, 0.5-0.9 ms at 3-7 us 
 third -- with a bench first, because its justification has just been removed and its remaining argument is
 unmeasured.
 
-`k_sort_dbg` stays behind `LLMGINE_SORT_DBG`: it is the probe, not an arm, and it is documented as producing
+`k_sort_dbg` stays behind `GFX906_QWEN4_SORT_DBG`: it is the probe, not an arm, and it is documented as producing
 wrong output.  `--verify` is unchanged with it set on a prompt that fits one chunk (the sort of 8 distinct
 slots is the identity): KL 1.257e-02 single, 1.078e-02 chunk 16, with and without.
 
@@ -8687,11 +8687,11 @@ from T=32 or 512 threads; R124 then removed the alternative (expert grouping) on
 bench's kernel is now an arm of the engine: `k_gemm_q8_tile<T>` in `kernels/q8_gemv.hip`, 32 rows a CTA
 (2 rows a lane group x 16 groups), `acc[2][16]` in registers across the K walk, one K-slice of 16 blocks
 (512 values) staged in LDS, one reduction a (row, token).  `gemv_batch` takes it when the depth is at least
-16, the shape has at least 1024 rows and `nblk <= 512`; **`LLMGINE_NO_TILE` restores the walk**, and
-`LLMGINE_EXACT_GEMV` turns it off, which is what keeps the bit-identity check meaningful (the arm reassociates
+16, the shape has at least 1024 rows and `nblk <= 512`; **`GFX906_QWEN4_NO_TILE` restores the walk**, and
+`GFX906_QWEN4_EXACT_GEMV` turns it off, which is what keeps the bit-identity check meaningful (the arm reassociates
 a row's sum, exactly as the LPR arm does).
 
-Interleaved, both prompt lengths, four pairs each (`old` = `LLMGINE_NO_TILE=1`):
+Interleaved, both prompt lengths, four pairs each (`old` = `GFX906_QWEN4_NO_TILE=1`):
 
 | | chunk 8 | chunk 8 old | chunk 16 | chunk 16 old | chunk 32 | chunk 32 old |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -8710,7 +8710,7 @@ that does exercise it is per-GEMV against the reference dot in `bench/r34_tile` 
 reassociation band, on every shape), plus the drift the arm accumulates over a long prompt, which is the LPR
 arm's own: last-position KL against the exact arm over the 240-token prompt is **0.331 for the tile arm and
 0.302 for the LPR arm** (0.120 against 0.199 over 19 tokens) -- a recurrent state amplifies per-step rounding,
-which is why the *chunked path* is required to be bit-identical under `LLMGINE_EXACT_GEMV=1` rather than
+which is why the *chunked path* is required to be bit-identical under `GFX906_QWEN4_EXACT_GEMV=1` rather than
 merely close, and that check is re-run and clean at chunks 16 and 32 (4 of 4 decode positions, `cmp`).
 Twelve greedy tokens off `The capital of France is` are the same string under both arms.
 
@@ -8739,7 +8739,7 @@ bug at chunk 32.
 
 `moe_union_bx` (q8.hpp) spent a flat 480 blocks above nassign 32, i.e. `bx = 480 / nassign`.  At chunk 32
 nassign is 256 and that asks for **one** block a row group: 277 tok/s.  A sweep of the budget at 3664 prompt
-tokens, chunk 32 (`LLMGINE_UNION_CAP`, interleaved):
+tokens, chunk 32 (`GFX906_QWEN4_UNION_CAP`, interleaved):
 
 | budget (blocks) | bx | tok/s |
 | --- | --- | --- |
@@ -8754,9 +8754,9 @@ tokens, chunk 32 (`LLMGINE_UNION_CAP`, interleaved):
 and at chunk 16 (nassign 128) the same sweep peaks at bx 7: 278-279 at bx 3, **283-284 at bx 7**, 278 at
 bx 15.  So the rule is **seven blocks an assignment**, not a flat cap: `cap = max(480, 7 * nassign)` for
 nassign >= 32, and R85's 240 blocks untouched for the decode arms (nassign <= 8).  Landed in `q8.hpp`
-(`LLMGINE_UNION_CAP` still overrides it for bisecting).
+(`GFX906_QWEN4_UNION_CAP` still overrides it for bisecting).
 
-Interleaved, four pairs a length, `old` = `LLMGINE_UNION_CAP=480 LLMGINE_TILE16=1`:
+Interleaved, four pairs a length, `old` = `GFX906_QWEN4_UNION_CAP=480 GFX906_QWEN4_TILE16=1`:
 
 | | chunk 8 | chunk 16 | chunk 32 |
 | --- | --- | --- | --- |
@@ -8803,7 +8803,7 @@ knobs says otherwise -- 256 threads, one row a lane group:
 so **depth 16 -> (T=16, 2 rows a lane group), depth 32 -> (T=32, 1 row)**; the head is byte-bound at 243 GB/s
 and does not move.  T=64 is refuted for the third time (registers and `T*16*36` = 36 KB of LDS, one block a
 CU): 10.02 against 4.63 on qkvz, 3.78 against 2.40 on ssm_out.  Landed as `launch_gemm_q8_tile<T, RPW>`, with
-`LLMGINE_TILE16` restoring R125's two launches of 16 at 32 rows.  Chunk 32: **+4%** over R125's tile arm
+`GFX906_QWEN4_TILE16` restoring R125's two launches of 16 at 32 rows.  Chunk 32: **+4%** over R125's tile arm
 (304-308 against 290-305 in a paired run), and that is the whole of (c).
 
 ### (d) Expert grouping, the re-issue half: also refuted -- and the shipped union is at 556 GB/s
@@ -8839,7 +8839,7 @@ So more blocks do not help -- the kernel is the 16-token dependent chain (10 shu
 8/16/32 **1.078e-02**, argmax 198 everywhere.  Bit-identity, the three checks that matter here: the union's
 grid is a schedule (new vs old budget bit-identical at chunks 16 and 32, default arms, `cmp` on
 `--dump-logits`); the T=32 arm's per-row order is R125's (T=32 vs T=16 bit-identical at 16 and 32); and
-chunked prefill vs the sequential run under `LLMGINE_EXACT_GEMV=1` is bit-identical at chunks 2/4/8/16/32
+chunked prefill vs the sequential run under `GFX906_QWEN4_EXACT_GEMV=1` is bit-identical at chunks 2/4/8/16/32
 (4 of 4 decode positions, 248320 logits each).  `r26_forward` **545 of 545**, `make smoke` ok, decode N=1
 73.1 tok/s at 4K and 73.5 at 32K (the union's decode grid is untouched, nassign 8 -> 240 blocks).
 `bench/r35_group` is in `make all`.
@@ -8849,7 +8849,7 @@ chunked prefill vs the sequential run under `LLMGINE_EXACT_GEMV=1` is bit-identi
 `k_gdn_step_nt` read q/k from global/L1/L2 instead of staging them in LDS (`lds=0`).  Chunk 32:
 299-301 -> **325-330 tok/s**, bit-identical.  `TileJobs<NJOB>` + `k_gemm_q8_tile_multi<T,RPW,NJOB>`
 merged the dense jobs that share a weight into one grid (host-computed `boff[]`); chunk 32 -> 343-346,
-chunk 16 -> 288.  `LLMGINE_SPLIT_CASE` at BATCH 32 got split-K for the 260-row shapes, and the tile gained
+chunk 16 -> 288.  `GFX906_QWEN4_SPLIT_CASE` at BATCH 32 got split-K for the 260-row shapes, and the tile gained
 an LPR template (`k_gemm_q8_tile<T,RPW,LPR,NT>` with `nblk<=8 -> LPR8`): 353-358 -> **362-365 tok/s**.
 `bench/r34_tile` sweep: head LPR16 124.4 -> T32 LPR4 128t **79.7 us** (399 GB/s); qkvz 7.47 -> **4.15**;
 ssm_out 1.81.  Tile ablations + PMC: LPR16 LDSBankConflict 26.97 vs 0.83 at LPR4, `SQ_WAIT_INST_LDS`
@@ -8913,7 +8913,7 @@ when `nassign == ntok*8`.  Chunk32 383, chunk64 424, chunk128 429, chunk256 **44
   with 512-thread launch also swept; LPR4 128t remained best.
 - Device PLE (`k_ple_gate_scale`, `k_ple_conv_add<DIM>`, `ple_insert_chunk_dev`): key/value batched exact,
   conv weight dequantised once, ring updated from tail D2H.  PLE phase 44.1 -> **14.4 ms**; chunk 256
-  **670-688 tok/s**.  Phase timer `LLMGINE_PHASE` shows 274-token run prep ~7.5 ms, PLE1 overlaps layer 0.
+  **670-688 tok/s**.  Phase timer `GFX906_QWEN4_PHASE` shows 274-token run prep ~7.5 ms, PLE1 overlaps layer 0.
 - Verify after device PLE: **argmax 198, max|dlogit| 1.152e+00, KL 5.937e-03** (improved from 9.064e-03).
 - Profile at chunk256 after this work (383.0 ms total, prefill 355.5 ms / 7833 rows): `k_gemm_q8_tile64
   <1>` 45.3 ms, grouped IQ3_S 38.3 + 29.5, grouped IQ2_S 22.4, `k_gdn_step_nt4<128,1>` 19.6, deep 13.8,
