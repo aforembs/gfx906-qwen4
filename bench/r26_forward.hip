@@ -6,6 +6,8 @@
 //                       [build/golden_qwen4_layer1.txt]
 //
 // A twelfth argument adds rung 35 (R72), the indexer's selection at a 3921-cell prompt.
+// A thirteenth argument adds rung 36 (R136), the indexer-active gate at 2052 tokens: fused score /
+// top-k / expand vs llama.cpp's golden selection, then gathered attention vs llama `attn_pregate-3`.
 //
 // The tenth and eleventh arguments add the top of the graph: rung 32 (R69) is layer 1 across ten tokens
 // with the engram's conv history carried, rung 33 (R70) is the final mixer and the LM head, and rung 34
@@ -337,6 +339,22 @@ static DevTensor load_q8(const GgufShard & sh, const std::string & name, int thr
     d.hq.resize((size_t)d.rows * d.nblk * QK8_0);
     d.hd.resize((size_t)d.rows * d.nblk);
     const DenseLoadStats st = load_tensor_q8soa(*t, sh.data(*t), threads, d.hq.data(), d.hd.data());
+    // R130/R134: the dense kernels read each row as all nblk lo 16 B halves then all nblk hi 16 B
+    // halves (the runner's stage_dt does the same repack); the loader still writes the natural block
+    // order.  Repack here or every Q8 GEMV rung compares a split-layout kernel against an
+    // interleaved CPU reference.
+    {
+        const size_t row_bytes = (size_t)d.nblk * QK8_0;
+        std::vector<int8_t> tmp(row_bytes);
+        for (int r = 0; r < d.rows; ++r) {
+            int8_t * row = d.hq.data() + (size_t)r * row_bytes;
+            memcpy(tmp.data(), row, row_bytes);
+            for (int b = 0; b < d.nblk; ++b) {
+                memcpy(row + (size_t)b * 16, tmp.data() + (size_t)b * QK8_0, 16);
+                memcpy(row + (size_t)(d.nblk + b) * 16, tmp.data() + (size_t)b * QK8_0 + 16, 16);
+            }
+        }
+    }
     d.wq = (int8_t *)dalloc(d.hq.size());
     d.wd = (__half *)dalloc(sizeof(__half) * d.hd.size());
     HIPCHK(hipMemcpy(d.wq, d.hq.data(), d.hq.size(), hipMemcpyHostToDevice));
@@ -353,9 +371,22 @@ static DevTensor load_q8(const GgufShard & sh, const std::string & name, int thr
 static std::vector<float> q8s_dot_ref(const DevTensor & w, const int8_t * aq, const __half * ad,
                                       int rows) {
     std::vector<float> out((size_t)rows);
-    for (int r = 0; r < rows; ++r)
-        out[r] = dot_q8_soa_ref(&w.hq[(size_t)r * w.nblk * QK8_0], &w.hd[(size_t)r * w.nblk], aq, ad,
-                               w.nblk);
+    for (int r = 0; r < rows; ++r) {
+        const int8_t * row = &w.hq[(size_t)r * w.nblk * QK8_0];
+        const __half * drow = &w.hd[(size_t)r * w.nblk];
+        float acc = 0.f;
+        for (int b = 0; b < w.nblk; ++b) {
+            int32_t isum = 0;
+            const int8_t * lo = row + (size_t)b * 16;
+            const int8_t * hi = row + (size_t)(w.nblk + b) * 16;
+            for (int i = 0; i < 16; ++i) {
+                isum += (int32_t)lo[i] * (int32_t)aq[b * QK8_0 + i];
+                isum += (int32_t)hi[i] * (int32_t)aq[b * QK8_0 + 16 + i];
+            }
+            acc += (float)__half2float(drow[b]) * (float)__half2float(ad[b]) * (float)isum;
+        }
+        out[r] = acc;
+    }
     return out;
 }
 
@@ -2607,6 +2638,145 @@ int main(int argc, char ** argv) {
                srt[(size_t)KTOP - 1] - srt[(size_t)KTOP], srt[0], band);
         HIPCHK(hipFree(dq)); HIPCHK(hipFree(dpk)); HIPCHK(hipFree(dscore));
         HIPCHK(hipFree(dtop)); HIPCHK(hipFree(dscr));
+    }
+
+    // ================================================================ 36. indexer-active context gate (R136)
+    //
+    // Rounds out rung 35: the runner only enables the indexer when ctx > 2048 and prompt+generated >
+    // 2048, so no rung above it ever exercised the fused score/top-k/expand path or the gathered
+    // attention.  This rung reads one compact llama.cpp dump at 2052 prompt tokens (the first point
+    // where n_pool=513 > 512 forces a top-k rejection) -- `build/golden_qwen4_attnctx.txt`, made by
+    // `LLAMA_DEBUG_N=9000000 LLAMA_DEBUG_PREC=1 LLAMA_DEBUG_FILTER='^(attn_pregate|Qcur|Kcur|Vcur)-3$'`
+    // (plus the filter's indexer names) and sliced to the last query/output token.  It checks the
+    // fused selection against llama.cpp's top-k and then the gathered attention's output against
+    // llama.cpp's own `attn_pregate-3`.
+    if (argc >= 14) {
+        const std::map<std::string, Golden> GC = load_golden(argv[13]);
+        printf("\n[36] indexer-active context gate (%zu tensors from %s)\n", GC.size(), argv[13]);
+        auto needC = [&](const char * n) -> const Golden & {
+            auto it = GC.find(n);
+            if (it == GC.end()) { printf("attnctx golden has no %s\n", n); exit(2); }
+            return it->second;
+        };
+        const Golden & qg = needC("indexer_q-3"), & kg = needC("indexer_k-3");
+        const Golden & tg = needC("indexer_top_k-3");
+        const Golden & Qc = needC("Qcur-3"), & Vc = needC("Vcur-3");
+        const Golden & Kc = needC("Kcur-3#2"), & Ac = needC("attn_pregate-3");
+        const int T = Kc.shape[2];                 // 2052 prompt cells
+        const int pos = T - 1;                     // last prompt position, 2051
+        const int NP = kg.shape[2];                // 576 padded pools
+        const int n_real = QSA_QWEN4.n_blocks_of(T); // ceil(T/4) = 513 -> top-512 drops one block
+        const int KTOP = tg.shape[0];
+        const int HD = qg.shape[0], NHI = qg.shape[1];
+        printf("     %d cells, %d pools (%d real), %d selected at pos %d\n", T, NP, n_real, KTOP, pos);
+        const std::vector<float> q = qg.v;
+        std::vector<__half> pk((size_t)NP * HD);
+        for (size_t i = 0; i < pk.size(); ++i) pk[i] = __float2half(kg.v[i]);
+        float * dq = (float *)dalloc(sizeof(float) * q.size());
+        __half * dpk = (__half *)dalloc(sizeof(__half) * pk.size());
+        float * dscore = (float *)dalloc(sizeof(float) * NP);
+        int * dtop = (int *)dalloc(sizeof(int) * KTOP);
+        int * dsel = (int *)dalloc(sizeof(int) * 2051);
+        HIPCHK(hipMemcpy(dq, q.data(), sizeof(float) * q.size(), hipMemcpyHostToDevice));
+        HIPCHK(hipMemcpy(dpk, pk.data(), sizeof(__half) * pk.size(), hipMemcpyHostToDevice));
+        // scores via the batched fused scan
+        launch_qsa_score_nt(dpk, dq, dscore, pos, NP, 1, s);
+        launch_qsa_topk_fused(dscore, dtop, pos, NP, 1, s, NP);
+        launch_qsa_expand_pos(dtop, dsel, pos, 2051, 1, 2051, s);
+        HIPCHK(hipStreamSynchronize(s));
+        const auto ours_k = to_host(dscore, NP);
+        std::vector<float> ref((size_t)n_real);
+        qsa_score_ref(q.data(), pk.data(), ref.data(), n_real, QSA_QWEN4);
+        check("fused indexer score vs qsa_score_ref", std::vector<float>(ours_k.begin(), ours_k.begin() + n_real),
+              Golden{{n_real}, ref}, 1e-5);
+        std::vector<int> top((size_t)KTOP), sel((size_t)2051);
+        HIPCHK(hipMemcpy(top.data(), dtop, sizeof(int) * KTOP, hipMemcpyDeviceToHost));
+        HIPCHK(hipMemcpy(sel.data(), dsel, sizeof(int) * 2051, hipMemcpyDeviceToHost));
+        std::vector<int> theirs((size_t)KTOP);
+        for (int i = 0; i < KTOP; ++i) theirs[(size_t)i] = (int)tg.v[(size_t)i];
+        std::vector<int> a(top), b(theirs);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        int same = 0;
+        for (int i = 0; i < KTOP; ++i) same += (a[(size_t)i] == b[(size_t)i]);
+        check("fused top-k set vs llama.cpp's", {(float)same}, Golden{{1}, {(float)KTOP}}, 0.0);
+        int sdup = 0, sadd = 0;
+        for (int i = 1; i < KTOP; ++i) sdup += (top[(size_t)i] == top[(size_t)i - 1]);
+        for (int i = 0; i < KTOP; ++i) sadd += (i && top[(size_t)i] < top[(size_t)i - 1]);
+        // sel: 2048 cells (512 blocks x 4) + (pos+1)&3 = 0 tail at T=2052
+        const int nsel = 2048 + ((pos + 1) & 3);
+        std::vector<int> sel_ref;
+        sel_ref.reserve((size_t)nsel);
+        for (int i = 0; i < KTOP; ++i)
+            for (int m = 0; m < QSA_QWEN4.kpool; ++m) sel_ref.push_back(b[(size_t)i] * QSA_QWEN4.kpool + m);
+        int sdiff = 0, sel_dup = 0;
+        {
+            std::vector<int> sv(sel.begin(), sel.begin() + nsel);
+            std::sort(sv.begin(), sv.end());
+            std::sort(sel_ref.begin(), sel_ref.end());
+            for (int i = 0; i < nsel; ++i) sdiff += (sv[(size_t)i] != sel_ref[(size_t)i]);
+            for (int i = 1; i < nsel; ++i) sel_dup += (sv[(size_t)i] == sv[(size_t)i - 1]);
+        }
+        check("fused expand vs llama.cpp's selected cells", {(float)sdiff}, Golden{{1}, {0.f}}, 0.0);
+        printf("     top-k duplicates %d, order violations %d; expand duplicates %d; nsel %d\n",
+               sdup, sadd, sel_dup, nsel);
+
+        // gathered attention output vs llama.cpp's attn_pregate-3, over llama.cpp's own K/V/Q.
+        // Same Q8 cache writer + rotation path as rung 23; the selection is the fused list just checked.
+        const int QD = 256, NH = 16, NKV = 2;
+        auto pack = [&](const std::vector<float> & x, std::vector<int8_t> & q, std::vector<__half> & qd) {
+            q.assign((size_t)(x.size() / QK8_0) * QK8_0, 0);
+            qd.assign(x.size() / QK8_0, __float2half(0.f));
+            pack_q8_soa_row(x.data(), q.data(), qd.data(), (int)x.size());
+        };
+        auto h2d = [&](const std::vector<int8_t> & q, const std::vector<__half> & qd, int8_t ** aq,
+                       __half ** ad) {
+            *aq = (int8_t *)dalloc(q.size());
+            *ad = (__half *)dalloc(qd.size() * sizeof(__half));
+            HIPCHK(hipMemcpy(*aq, q.data(), q.size(), hipMemcpyHostToDevice));
+            HIPCHK(hipMemcpy(*ad, qd.data(), qd.size() * sizeof(__half), hipMemcpyHostToDevice));
+        };
+        const int qnblk = QD / QK8_0;
+        const size_t ncells = (size_t)NKV * T * qnblk;
+        int8_t * dkq = (int8_t *)dalloc(ncells * QK8_0);
+        int8_t * dvq = (int8_t *)dalloc(ncells * QK8_0);
+        __half * dkd = (__half *)dalloc(ncells * sizeof(__half));
+        __half * dvd = (__half *)dalloc(ncells * sizeof(__half));
+        std::vector<float> kf((size_t)T * NKV * QD), vf((size_t)T * NKV * QD);
+        for (size_t i = 0; i < kf.size(); ++i) { kf[i] = Kc.v[i]; vf[i] = Vc.v[i]; }
+        float * dkf = up(kf), * dvf = up(vf);
+        launch_hadamard64(dkf, (int)kf.size(), s);
+        launch_hadamard64(dvf, (int)vf.size(), s);
+        std::vector<kv_job> jobs((size_t)T);
+        for (int c = 0; c < T; ++c)
+            jobs[(size_t)c] = kv_job{dkf + (size_t)c * NKV * QD, dvf + (size_t)c * NKV * QD,
+                                     dkq, dkd, dvq, dvd, c};
+        kv_job * djobs = (kv_job *)dalloc(sizeof(kv_job) * jobs.size());
+        HIPCHK(hipMemcpy(djobs, jobs.data(), sizeof(kv_job) * jobs.size(), hipMemcpyHostToDevice));
+        launch_kv_write_jobs_vec(djobs, T, NKV, QD, T, s, 128);
+        std::vector<float> qrot = Qc.v;
+        hadamard64_ref(qrot.data(), (int)qrot.size());
+        std::vector<int8_t> qp; std::vector<__half> qpd;
+        pack(qrot, qp, qpd);
+        int8_t * aq; __half * ad; h2d(qp, qpd, &aq, &ad);
+        const int nsplit = 16;
+        const size_t nscr = attn_split4_scratch(NH, qnblk * QK8_0, nsplit);
+        float * pm = (float *)dalloc(sizeof(float) * nscr);
+        float * ps = (float *)dalloc(sizeof(float) * nscr);
+        float * pacc = (float *)dalloc(sizeof(float) * nscr);
+        float * datt = (float *)dalloc(sizeof(float) * NH * QD);
+        launch_attn_split4g_q8_nt_sel(aq, ad, dkq, dkd, dvq, dvd, datt, pm, ps, pacc, dsel, 2051,
+                                      NH, NKV, pos, 1, qnblk, s, T);
+        HIPCHK(hipStreamSynchronize(s));
+        launch_hadamard64(datt, NH * QD, s);
+        HIPCHK(hipStreamSynchronize(s));
+        check("gathered attention (llama Q/K/V, fused selection) vs llama attn_pregate-3",
+              to_host(datt, NH * QD), Golden{{NH * QD}, Ac.v}, 1e-2);
+        HIPCHK(hipFree(dq)); HIPCHK(hipFree(dpk)); HIPCHK(hipFree(dscore)); HIPCHK(hipFree(dtop));
+        HIPCHK(hipFree(dsel)); HIPCHK(hipFree(dkq)); HIPCHK(hipFree(dvq)); HIPCHK(hipFree(dkd));
+        HIPCHK(hipFree(dvd)); HIPCHK(hipFree(dkf)); HIPCHK(hipFree(dvf)); HIPCHK(hipFree(djobs));
+        HIPCHK(hipFree(aq)); HIPCHK(hipFree(ad)); HIPCHK(hipFree(pm)); HIPCHK(hipFree(ps));
+        HIPCHK(hipFree(pacc)); HIPCHK(hipFree(datt));
     }
 
     // ================================================================ 25. the layer as one function

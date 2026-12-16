@@ -8939,3 +8939,580 @@ In-engine chunk256: **0.388-0.392 s** (4 interleaved runs, ≈700 tok/s on the 2
 ok.  Not re-run after R132: full 3664-token ladder, 545-check `r26_forward`, decode regression check
 (previous R127 baseline: 3664 prompt 353-355 tok/s; `r26_forward` 545/545, `make smoke` ok).  `gdn_step_nt`
 default remains 256 (engine was a wash vs 128; microbench favored 128 by ~0.6 ms/30 layers).
+
+## R133 -- tile64 reuse mapping: four rows a lane group (bit-identical, 3664 prompt 4.50 -> 4.36 s) (2026-12-15)
+
+`k_gemm_q8_tile64` (used for both single and multi-job launches, and by `gemv_multi_chunk64` at chunk
+64/128/256) walked one row x 32 tokens per lane group, so every dot re-read the staged activation from
+LDS: at LPR=4, 8 tokens x 4 rows with the same 32 accumulators a lane must hold (`acc[4][8]`) reuses
+each activation load across four rows.  The K-slice walk and the LPR=4 reduction are unchanged, so the
+per-output summation order is identical.
+
+- Microbenchmark (`/tmp/tile_opt2`, 12288x2048, 2048x4096, 8192x2048, 8192x256): 1.21-1.29x against
+  the 1-row mapping, max |d| 0.0e+00; RR=2 was 1.10-1.18x and RR=8 spills (3x slower).
+- In-engine rocprof profile (274-token prompt, chunk 256): tile64 **75.2 -> 64.4 ms** (320 launches,
+  14.4% of the kernel), total GPU dispatch time **378.3 -> 365.8 ms**.
+- Full 3664-token prompt, chunk 256, three interleaved pairs: R132 **4.502/4.503/4.504 s (814 tok/s)**
+  -> R133 **4.336/4.364/4.372 s (840 tok/s)**; every pair faster, ~3.1%.
+- Bit-identical: `--dump-logits` cmp against the R132 binary at chunks 64/128/256; `--verify` unchanged
+  (argmax 198, max |dlogit| 1.152e+00, KL 5.937e-03); decode N=1 8 tokens at 4K 64.1 tok/s both;
+  `make smoke` passes.
+- Measured and not kept: extending `k_gemm_q8_tile128` to all nblk (0.399 vs 0.396 s, slower);
+  tile128 RR=2 (bit-identical but neutral/0.4% slower engine); lowering the multi-job tile64 threshold
+  to tot>=1024 (neutral in 6 pairs); single-chain `dot8` in tile64 (~3-5% on the microbenchmark but
+  reassociates, and only ~1% combined in engine, within this box's drift); deep split-K at BATCH=64
+  (bit-identical, 0.404-0.410 vs 0.393-0.396 s: 64 accumulators/thread lose more than half the weight
+  reads gain); grouped IQ3_S at LPR=WAVE with G=8 (0.455 vs 0.388 s; LPR64 G4 equal), and ROWS=2 for
+  grouped IQ2_S/IQ2_XXS/IQ2_XS (median 0.3895 vs 0.392 s, within drift -- not wired).
+- Caution for the verification ladder: `r26_forward` is **not green on this tree before R133** (clean
+  R132 checkout reproduces the same failures: short layer-0 run 32 rung pass / 45 fail, rung 3
+  `qkvz vs dot_q8_soa_ref` off by 2.79e+01; full 94/451, worst chained `l_last-5` 3.21).  The exact
+  rungs/numbers are unchanged by R133, so this is a pre-existing harness/repack discrepancy (R128-R132
+  changed dense storage/split-K and the harness was not re-run after R127), not an R133 regression.
+
+## R134 -- prefill dense/MoE instruction cuts, LPR16 nblk16 groups, r26_forward repaired (2026-12-15)
+
+Three bit-identical kernel changes plus the verification-harness fix, all gated on `--dump-logits`
+chunk 64/128/256, `--verify`, `make smoke`, and full `r26_forward`.
+
+- **`dot8_seq`** (one `sdot4` chain instead of four): integer addition is associative mod 2^32, so the
+  8-sdot sum is bit-identical to `dot8_ilp4`, and the tiled kernels already have 4x8 independent dots
+  for ILP while the four-chain form held extra live registers.  Applied to `k_gemm_q8_tile64`,
+  `k_gemm_q8_tile128`, `k_gemm_q8_tile`, `k_gemm_q8_tile_multi`, `k_gemv_q8s_deep`,
+  `k_gemv_q8s_deep_multi`.  In the 274-token rocprof run tile64 went **66.5 -> 61.8 ms**, and a
+  4-pair 3664-token comparison gave a consistent **~55 ms** (every pair faster) before the later wins.
+- **IQ1_M union activation sums hoisted**: the `delta * sum(a)` term depends only on the activation;
+  its four 8-value sums were recomputed with two extra `sdot4`s inside every row of the expert slab.
+  Precomputing them once per lane/slot halves the inner-loop `sdot4` count (bit-identical).  IQ1_M
+  kernel time in the 274-token profile dropped **9.27 -> 6.19 ms**; 4-pair full-prompt comparison
+  ~20 ms faster (3 of 4 pairs).
+- **LPR16 for nblk<=16 grouped IQ2_S/IQ2_XXS/IQ2_XS/IQ3_XXS**: these launched `LPR=32, SLOTS=1` with
+  lanes 16..31 doing nothing for the nblk16 down projections (the kernel skipped `b>=nblk`, still paid
+  the 32-lane reduction).  A group-only `lpr_for` now picks `LPR=16, SLOTS=1` and `lpr_sum<16>`
+  (same 4-step tree the old 5-step half-wave tree computed with four zero halves, so bit-identical).
+  The four nblk16 template times in the 274 profile roughly halved: IQ2_S 7.87 -> 4.06 ms,
+  IQ3_XXS 7.56 -> 3.82, IQ2_XS 2.01 -> 1.05, IQ2_XXS 1.87 -> 0.95; grouped total 142.8 -> 130.9 ms.
+- **Result**: full 3664-token prompt, chunk 256, four interleaved pairs against the R133 binary:
+  R133 **4.451/4.416/4.385/4.418 s** (median 4.418, 829 tok/s this session) -> R134
+  **4.246/4.238/4.253/4.254 s** (median 4.248, 863 tok/s), **-170 ms / -3.84%**, every pair faster.
+  274-token prompt pairs: 0.394 -> 0.379-0.383 s (three pairs, every one faster).  Box drift makes
+  absolute tok/s move 3-4% between sessions; the paired deltas are the measurement.
+- **`r26_forward` fixed**: R133 found the harness red on the clean baseline (94/451).  `load_q8` was
+  still writing the natural interleaved Q8 row while R130's kernels read split 16 B halves; the
+  harness now performs the same lo/hi repack as `runner::stage_dt`, and `q8s_dot_ref` reads the split
+  layout.  `r26_forward` is back to **545 rung(s) passed, 0 failed**.
+- **Rejected in the same pass** (all measured and reverted): grouped IQ3_S G=8 with
+  `launch_bounds(256,1)` (removes the spills but drops occupancy: IQ3_S 69 -> 96 ms, and the IQ2 group
+  launchers still hard-code G=4 so the trial's G=8 was also dropping assignments -- do not wire G=8
+  piecemeal); grouped IQ1_M with precomputed sums (spills 156 B scratch, 11.5 vs 6.2 ms); grouped IQ2
+  at LPR=8/SLOTS=2 (KL 1.50e-2, worse than golden 9.13e-3, for only ~2 ms); tile128 RR4 (neutral);
+  tile_multi RR4 with LDS weight staging (slower: 19.9 vs 19.4 ms); deep split-K NT=512 (31.5 vs
+  25.2 ms); attention `CTILE=4` query hoist (neutral/slower); pre-decoding both IQ3_S slots (slower).
+- **4K profile note** (3664 tokens, chunk 256: total GPU dispatch 4231.7 ms over 50514 launches): tile64 936.5 ms (22%), MoE grouped+IQ1M 1748 ms (41%), attention split/combine 310 ms
+  (7.3%), GDN 260 ms (6.1%), HC ~185 ms (4.4%), deep 205 ms.  Attention indexer (`qsa`) can only
+  truncate prefixes longer than its top_k=2051 cells; at 3664 tokens the average prefix (~1830) is
+  below that, so the indexer is a 8K+ context lever, not a 4K one.
+
+## R135 -- indexer wired (batched QSA + gathered attention), grouped G4 inner-loop guards, idle-lane arm (2026-12-15)
+
+This closes roadmap items 2 (small-nblk lane arm), 3/6(b) (the indexer in the engine) and 4
+(grouped MoE cleanup); item 5 and dense item 6 leftovers are assessed at the end.
+
+- **Batched QSA kernels** (`include/gfx906-qwen4/qsa.hpp`): `k_qsa_score_nt` scores all query heads
+  against the pooled-key cache in one launch (`blockIdx.y` = token, `n_pool` dynamic);
+  `k_qsa_topk_fused` does the top-2048-cell selection for a token in one 256-thread block (8-pass
+  byte radix select, shared bitset + prefix histogram to emit selected blocks in ascending order);
+  `k_qsa_expand_pos` expands selected blocks to cells and appends the `nsel = 2048 + ((pos+1)&3)`
+  tail cells.  Unit test `/tmp/test_qsa_nt` reports `qsa_nt test ok (0 bad) nvis=527` after the
+  sorted-emission rewrite.  `k_attn_split4g_q8_nt_sel` in `kernels/layer.hip` gathers cells
+  through the selected-index list (fixed 16 splits / `per=129`, reused combine), and unit tests
+  match the compact attention at `maxdiff 0.000e+00` (including the identity selection and two
+  tokens).
+- **Runner wiring** (`bench/r27_runner.hip`): indexer q/k/norm weights are resident DT blocks;
+  state carries the pooled-key cache (`ik_pool`, one 128-half row per 4-cell block) and a 4-row
+  raw-key ring; `idx_update_prefill`/`idx_update_one` do mean4 -> RMSNorm -> RoPE at the block's
+  first member and write the pool only on 4-cell boundaries.  `g_idx_on = !(batch>1 ||
+  GFX906_QWEN4_BATCH_PATH) && ctx > 2048 && ids.size()+ntokens > 2048`.  In the chunk path the
+  indexer q/k projections join wq/wk/wv as `gemv_multi<5>` (tile64 gained its `<5>` arm), query
+  norm + partial NEOX rope are batched, and both prefill and single-token attention use the
+  gathered kernel when `tpos >= 2048`; the old `launch_attn_split4g_q8_nt` stays the fallback.
+- **Indexer validation**: against fresh llama-eval-callback dumps at 2051/2052 tokens,
+  runner-vs-golden indexer q maxdiff 0.026-0.045 / rms 0.007-0.009 (golden rms ~1.1), pooled keys
+  maxdiff 0.266 / rms 0.024 (golden rms ~1.17), and the selected 512 blocks are **exactly equal**
+  to llama's golden and the CPU reference; at 2051 llama/runner both drop block 255 as top-k
+  truncates to 512 pools.  Selection has no duplicates and is ascending.  Full logits vs R134:
+  p2048, p2049, p2050b are bit-identical (0.0), while p2051/p2052 differ only where the top-512
+  truncation begins (p2051 max 0.629, p2052 6.477) -- model semantics, not a kernel error.
+  Chunk 64/128/256 dumps on the 274-token prompt are bit-identical to the R133 baseline;
+  `--verify` remains KL 5.937e-03, max |dlogit| 1.152e+00, argmax 198; `make smoke` rc 0;
+  `r26_forward` 545/545.
+- **Performance** (GPU is ~3% session-variable; paired deltas are the measurement): 3664-token
+  prompt chunk 256, 3 pairs, R134 **4.249/4.264/4.284 s** (median 4.264, 859 tok/s) -> R135
+  **4.178/4.223/4.205 s** (median 4.205, 871 tok/s), **-59 ms / -1.4%**.  Long prompts (single runs,
+  R134 baseline in parens): p8k **8.593 s = 853** (9.441 s = 776), p16k **17.401 s = 842**
+  (26.015 s = 563), p30k **35.407 s = 847** (114.983 s = 261).  The curve is flat from 3.7K to
+  30K tokens, as intended: attention now costs top-2051 cells rather than O(ctx^2).
+- **Item 2 idle-lane arm**: added a `WAVE/4` last-per-row arm for dense/MoE GEMV when `nblk <= 16`
+  in IQ2_S/IQ2_XS/IQ2_XXS/IQ3_XXS (`*_lpr_for`/`*_lpr_group_for` and a new dispatch in the
+  launcher/group launcher); duplicate group branch cleaned to one `go(...)`.  Logits are
+  bit-identical on prefill and decode, decode 4K N=1 is neutral (no measurable gain, no loss);
+  kept as the audited small-nblk shape.
+- **Item 4 grouped G4 inner-loop cleanup**: the five grouped MoE kernels (`iq3s`, `iq2s`, `iq2xs`,
+  `iq2xxs`, `iq3xxs`) zero-pad `aq/asc` for inactive `gj` but still carried `if (gj < ng)` inside
+  every `sdot4`/accumulate inner loop.  Removing those inner guards (loading and final output
+  store still guarded) makes the whole loop uniform and is bit-identical (`cmp` chunk 64/128/256
+  and p2052).  Profile 4K group total **1626.1 -> 1547.1 ms** (-79 ms): iq3s `<2,32,4,2>`
+  488.5 -> 460.0, `<2,8,4,2>` 363.2 -> 349.1; iq2xxs `<2,32,4,4>` 141.3 -> 128.9; iq2xs
+  124.7 -> 112.5; iq2s 283.6 -> 276.2; iq3xxs 85.5 -> 84.1 (VGPR 128 -> 120).  Paired at 3664
+  tokens: R135-indexer 4.247/4.253/4.240 -> +cleanup 4.215/4.207/4.253 ms (~0.5-0.8%).
+- **Rejected / wash**: `iq3s` ROWS=1 for the `LPR == WAVE/8`/nblk16 down arm: `<2,8,4,1>` was
+  slower (29.8 -> 31.6 ms) while the unrelated gate/up template moved 42.5 -> 38.3 (noise) --
+  reverted as a wash.  Tile64 weight staging with the lower 128 threads loading the low `int4`
+  halves and upper 128 the high halves (all 256 active) was bit-identical but a wash
+  (4.211 vs 4.217 s paired median) -- reverted.  Dense item 6 leftovers (tile128/tile_multi
+  shape-specific mappings, tile64 further micro-scheduling) were not pursued beyond that staging
+  trial: tile64 is ~22% of 4K time at 128 VGPR/2 CTAs per CU, and the per-shape sweeps in R133
+  found only noise for the adjacent mappings.  **Item 5 (chunk-parallel GDN scan) assessed and
+  deferred**: R118 already made the chunk's GDN step one launch per layer per chunk with the state
+  row in registers and the token loop inside the kernel; the remaining 173.8 ms (step_nt8) + 45.0
+  ms (conv) is ~5-6% of 4K and the delta rule's per-token rank-1 update is sequential in each
+  state row.  A chunk-parallel WY/scan is a different algorithm (changes arithmetic and adds
+  matrix work), so it cannot pass the bit-identity gate; it is an open item only if exactness is
+  relaxed.  The 256K decode speedup from the indexer was not re-measured in this pass; short
+  prompts (and all existing verify/smoke gates, which use ctx 512/1024) take the indexer-off path.
+
+## R136 -- indexer context gate, grouped MoE bx/specialization, long-context measurement (2026-12-15)
+
+Continues the post-R135 plan with items 1 (context gate/measure) and 2 (grouped MoE).
+
+- **Rung 36, indexer-active context gate** (`bench/r26_forward.hip`): reads a new 26 MB golden
+  `build/golden_qwen4_attnctx.txt` composed from a fresh llama.cpp dump at 2052 prompt tokens
+  (`LLAMA_DEBUG_N=9000000 LLAMA_DEBUG_PREC=1 LLAMA_DEBUG_FILTER='^(attn_pregate|Qcur|Kcur|Vcur)-3$'
+  llama-eval-callback -m shard1 -f /tmp/p2052.txt -n 1 -ngl 0 -t 48 -b 4096 -ub 4096 -c 4096`,
+  sliced to the last token for `Qcur-3`/`attn_pregate-3`, keeping all `Kcur-3#2`/`Vcur-3`) plus the
+  existing `/tmp/gidx2052` indexer dump sliced to the last token (`indexer_q-3:2051`,
+  `indexer_top_k-3:2051`).  At 2052 cells / 576 padded pools / 513 real pools (the first rejecting
+  context: top-512 drops one block) it checks the exact runner kernel chain:
+  - fused `k_qsa_score_nt` vs `qsa_score_ref`: max 9.54e-07 (tol 1e-5);
+  - `k_qsa_topk_fused`: 512/512 pool IDs exactly equal to llama.cpp's `indexer_top_k-3`, duplicates
+    0, order violations 0;
+  - `k_qsa_expand_pos`: 2048 selected cells exactly equal to the golden block expansion, duplicates
+    0 (`nsel = 2048 + ((pos+1)&3) = 2048`);
+  - gathered `launch_attn_split4g_q8_nt_sel` over llama.cpp's own Q/K/V and that fused selection vs
+    llama.cpp's `attn_pregate-3`: max |d| **8.15e-03** (tol 1e-2, the Q8-cell floor).
+  `r26_forward` with all twelve goldens: **37 rungs, 549/549 passed** (was 545).
+- **Grouped MoE bx rule** (`include/gfx906-qwen4/q8.hpp`): R135's grouped launchers still used
+  `moe_union_bx`, which at chunk 256 (nassign 2048) asks for **7 blocks a group** and re-stages the
+  group's activations in every block.  Profiling bx 2/3/4/5/6 on `/tmp/r27_ngspec` gave a flat optimum
+  at **2-3 blocks a group** per format; added `moe_group_bx_pick(rows,nassign,dflt,small_def)` --
+  `nassign >= 512` uses per-format defaults (iq3s 3/3, iq2s 2, iq2xs 3, iq2xxs 2, iq3xxs 3), smaller
+  chunks keep the old union rule (iq3s keeps its rows>=1024 ? 2 : 4 small default), and
+  `GFX906_QWEN4_GROUP_BX` still overrides all formats.  At bx3 the profile group total fell
+  1594.5 -> 1513.2 ms (**-81.3 ms, -5.1%**), clipped per format: iq3s gate 486.5 -> 478.2 ms,
+  down 364.7 -> 344.6; iq2s 268.0 -> 257.4; iq2xxs 139.6 -> 122.5; iq2xs 116.1 -> 103.1;
+  iq3xxs 81.6 -> 76.8.  Same-session 4K profile total 4149.6 -> 4061.0 ms (-88.6 ms).
+- **ng==4 full-group specialization**: the five grouped kernels already had `if (gj < ng)` inside
+  every sdot/accumulate loop removed in R135; wrapping the body in `run_rows<FULL>` and dispatching
+  `ng == G` to an unguarded `FULL=true` arm vs partial-group guarded arm is bit-identical, but after
+  the bx fix it only helps iq3s/iq2xs/iq3xxs (at bx3: down -8.3 ms, iq2xs -8.0, iq3xxs -1.7;
+  gate flat).  It **regressed iq2s/iq2xxs** (bx3 +0.6 / +2.4 ms; iq2s scratch 8 -> 12 B), so those
+  two were restored to the R135 bodies.  Net specialization gain at bx3 ~12 ms profile (~0.3% total).
+- **Performance**: paired 3664-token prompt chunk 256, 3 pairs: R135 **4.228/4.209/4.176 s**
+  (median 4.209, 871 tok/s) -> R136 **4.141/4.157/4.153 s** (median 4.153, **882 tok/s**),
+  **-56 ms / -1.33%**.  Chunk 64 p4080 5.157 -> 5.114 s (711 -> 716), chunk 128 4.558 -> 4.576 s
+  (within drift); chunk 256 p240b bit-identical.
+- **Rejected**: iq3s group down `LPR=16,SLOTS=1` (335.1 -> 377.4 ms; LPR8 slots2 wins); iq3s
+  `ROWS=4` (gate spills 92 B, 463.2 -> 773.8 ms); iq2s/iq2xxs ng specialization (above).
+- **Long-context measurements** (runner gained `--prompt-file FILE` for prompts over
+  `MAX_ARG_STRLEN`):
+  - 7.3K prompt, full residency at `--ctx 8192` (256/256 experts, chunk 256): R136 prefill
+    **8.472 s = 865 tok/s**, decode 8 tokens **58.1 tok/s**; R134 9.451 s = 775 tok/s,
+    decode 57.2 tok/s (R136 prefill -10.4%, decode +1.6%, indexer active but attention is a small
+    share at 7K).
+  - 29,319-token prompt (`p32k.txt`), `--ctx 32768`, chunk 256: **34.820 s = 842 tok/s**
+    (R135's 30,000-token 35.407 s = 847 tok/s p30k is flat within drift).
+  - 7.3K prompt at `--ctx 131072`, chunk 64, hybrid residency (235/256 experts host `--no-gather`):
+    R136 prefill **106.646 s = 69 tok/s**, decode **37.8 tok/s**; R134 prefill 83.846 s = 87 tok/s,
+    decode 37.3 tok/s.  Indexer overhead at 7K is visible when the hybrid 40-syncs/token chain
+    dominates; at 37.8 vs 37.3 the decode gain is small at this position.
+  - 7.3K prompt at `--ctx 262144`, chunk 64, hybrid (203 experts): R136 prefill **172.528 s =
+    42 tok/s**, decode **23.0 tok/s**; R134 was not completed in this pass.  Note the high-ctx
+    prefill chunk256 arm currently cannot fit its 3 GB hybrid staging beside the default arena
+    headroom (`hipMalloc` after staging); chunk 64 is the working measurement arm.  Full 128K/256K
+    token prefill was not run: all-256-expert arena + KV state exceed 16 GB, the hybrid chain runs
+    ~42-69 tok/s, so a full 128K prompt would take ~30 min.  This memory/hybrid interaction is the
+    remaining long-context constraint; the gate/selection/attention path itself is verified above.
+- **Gates (final tree)**: chunk 64/128/256 `--dump-logits` bit-identical to R133;
+  `--verify` KL **5.937e-03**, max |dlogit| **1.152e+00**, argmax **198**; `make smoke` rc 0;
+  `r26_forward` **549/549** (all twelve goldens, including rung 36).
+
+## R137 -- hybrid staging memory fix, batch-path indexer, rejected dense/GDN arms (2026-12-16)
+
+Continues the post-R136 prefill work: first tested the profile's dense and GDN levers, then fixed the
+high-context memory limit and the batch-path indexer.
+
+- **Rejected in the same pass (all measured and reverted):**
+  - `k_gemm_q8_tile64` widened to 512 threads/64 rows for the large-M shapes, a T=128 arm for the
+    small-M shapes, and a depth-64 split-K batched kernel for the 260x8192 shape.  The split-K store
+    layout was first generalised as `out[(ch*KSPLIT+split)*32+tt]`, which corrupted the BATCH<=32 arm;
+    restoring the old layout for BATCH<=32 made all three arms bit-identical at chunks 64/128/256.
+    They were then **slower**: 3664-token prefill 3 interleaved pairs R136 897/896/876 vs R137
+    825/835/820 tok/s (~6-8%), profile total 4175.2 -> 4321.3 ms; `k_gemm_q8_tile64<2>` 453.9 ->
+    556.2 ms, `k_gemm_q8_tile64<1>` 350.9 -> 378.0 ms, `k_gemv_q8s_deep<32,...>` 204.1 -> 340.7 ms.
+  - `k_gdn_step_nt8` rows-per-group (RPG=2/4) sharing the q/k loads and decay/beta across rows:
+    bit-identical to R136 but slower at 510 launches (175.4 ms -> 224.8/358.6 ms for RPG2/RPG4 at
+    NT=128; 225.1/334.1 ms at NT=256), so left at RPG=1.
+- **Hybrid staging slabs** (`bench/r27_runner.hip`, `slices_init`): the per-token staging-slab copies
+  are only read by the **host** FFN path (`!g_dev_chain`); the device hybrid chain gathers misses into
+  the arena's spare slabs and processes its per-token calls serially.  The allocation rule changed from
+  `nsl = g_dev_ffn_ok ? 1 : g_nb` to `nsl = (g_dev_ffn_ok || g_dev_chain) ? 1 : g_nb`.  That removes
+  3 GB of unused staging at a 256-token chunk (and 756 MB at chunk 64), so `--prefill-chunk 256` now
+  fits beside the hybrid arena at ctx 128K and 256K where R136 failed the `hipMalloc`.  Same-session
+  paired 7.3K prompt (`--no-gather --tokens 1`, decode one token):
+  - ctx 131072 (235 experts/block): chunk 64 **80.494 s = 91 tok/s**, decode 44.0 tok/s; chunk 256
+    **79.003 s = 93 tok/s**, decode 43.9 tok/s (-1.49 s, -1.85% prefill).  (R136's session clock was
+    slower: chunk64 was 106.646 s = 69 tok/s / decode 37.8.)
+  - ctx 262144 (202-203 experts/block): chunk 256 **139.857 s = 52 tok/s**, decode 31.2 tok/s (now
+    fits); chunk 64 **141.017 s = 52 tok/s**, decode 31.7 tok/s (-1.16 s, -0.8%).  R136 chunk64 was
+    172.528 s = 42 tok/s / decode 23.0 in the slower session.
+  - Full-residency 4K prefill is unchanged: 3 alternating pairs, R136 4.091/4.106/4.095 s (median
+    4.095 s, 896 tok/s) vs R137 4.105/4.113/4.168 s (median 4.113 s, 891 tok/s), within drift.
+- **Batch-path indexer** (`bench/r27_runner.hip`): the indexer is no longer forced off for
+  `--batch N` / `GFX906_QWEN4_BATCH_PATH`; `attn_block_b` folds `iq`/`ik` into `gemv_multi<5>` when
+  `g_idx_on`, updates each token's own `State` with `idx_update_one` when `!g_prefill`, and the
+  per-token attention loop takes the gathered `launch_attn_split4g_q8_nt_sel` branch whenever
+  `g_idx_on && pos >= 2048` (not only prefill).  The per-slot pools/rings already existed from R135.
+  Verification at ctx 4096 against a last-prompt logits golden from the chunk-256 prefill path:
+  - 2199-token prompt, `--batch 2 --tokens 1`: new argmax **271** exact, max |dlogit| **1.372**,
+    KL **5.883e-03**; baseline without batch indexer argmax 271, max 1.458, KL 6.538e-03.  Sequences
+    agree (`yes (same prompt, greedy -- bit-identical logits)`).
+  - 2749-token prompt, `--batch 2 --tokens 1`: new argmax 271 exact, max 1.485, KL **6.380e-04**;
+    baseline max 1.634, KL 9.486e-04; sequences agree.
+- **Gates (final tree)**: chunk 64/128/256 `--dump-logits` **bit-identical** to R136; `--verify
+  build/golden_qwen4_head10.txt` at `--prefill-chunk 8`: argmax **198**, max |dlogit| **1.152e+00**,
+  KL **5.937e-03**; `make smoke` rc 0; `r26_forward` with all twelve goldens **549/549**.
+
+## R138 -- staged-LDS grouped MoE, per-format G (2026-12-16)
+
+The 4K full-residency profile put grouped MoE at 1481.9 ms of 3982.3 ms.  R133/R137 showed the
+register G=8 arm spills (VGPR 128, scratch 248-280 B) and costs 2.7x more time, so the group's Q8
+activations are now staged in shared memory instead of living in registers: each new
+`k_gemv_moe_group_<fmt>_lds` kernel keeps the old one-CTA-per-(row-block, expert-slot-group) mapping,
+cooperatively loads the `ng` active assignments into dynamic shared memory, `__syncthreads()`, then
+decodes each row's weights once and dots every active assignment from LDS.  Staging fills only the
+`ng` active slots, and the per-output `sdot4` accumulation order is unchanged (bit-identical).
+
+- **Layouts**: IQ3_S / IQ2_XS / IQ3_XXS use a stride-12-int layout (8 Q8 values + 4 pad ints) for
+  4-way-minimum LDS bank conflicts.  IQ2_S / IQ2_XXS use a 32 B SoA `int4` layout (two `[LPR]` int4
+  planes): the stride-12 layout at G=8 plus IQ2_S's 10 KB grid tables is 36.9 KB/CTA and drops
+  occupancy to one CTA/CU, while the SoA layout is 28.6 KB total and keeps two CTAs.
+- **Per-format G**: IQ3_S uses **G=8**; IQ2_S, IQ2_XXS, IQ2_XS and IQ3_XXS use **G=4**.  The runner
+  builds the G=4 and G=8 descriptor lists only when a block's gate/up/down formats need each
+  (`k_moe_group` 864 launches vs 1280 for both every block; +3.0 ms).  `GFX906_QWEN4_GROUP_G=4|8`
+  still forces all formats to one G for A/B runs.
+- **Measurements** (full-residency 4K, `--no-gather`, prompt `/tmp/p4080.txt` = 3664 tokens):
+  - 3 interleaved pairs at `--prefill-chunk 256`: R137 **4.097/4.096/4.096 s = 894/894/895 tok/s**
+    (median 4.096) vs R138 **3.935/3.940/3.924 s = 931/930/934 tok/s** (median 3.935, **-3.9% time**).
+  - Same prompt at chunk 64: R137 5.105 s = 718 tok/s vs R138 **4.957 s = 739 tok/s** (-2.9%).
+  - `rocprofv3 --kernel-trace` profile total **3982.3 -> 3762.3 ms (-220 ms)**; grouped MoE total
+    **1481.9 -> 1271.9 ms (-210 ms)**:
+    - IQ3_S **794.1 -> 663.9 ms (-130.1)**: `k_gemv_moe_group_iq3s_lds<2,32,8,2>` 424.7 ms / 576
+      launches, `<2,8,8,2>` 239.2 ms / 480 (VGPR 60/64, scratch 0).
+    - IQ2_S **301.2 -> 270.4 ms (-30.8)** at G=4 (220.9 + 49.5 ms; VGPR 64/48, scratch 0).
+    - IQ2_XXS **132.9 -> 119.1 ms (-13.8)**; IQ2_XS **119.2 -> 101.0 ms (-18.2)**; IQ3_XXS
+      **123.6 -> 103.5 ms (-20.1)** (VGPR 56/64/64, scratch 0).
+- **Rejected variants in the same pass**: IQ3_S SoA `int4` layout was ~1-2% slower than stride-12
+  (direct 4.015-4.042 s vs 3.959-3.975 s in the early pair); IQ2_S G=8 stride-12 drops to one CTA/CU
+  and is 2x slower (486.6 ms vs 270.4 ms at G=4); IQ2_S G=8 SoA is also slower than G=4 staged
+  (308 vs 270 ms); IQ2_XXS G=8 is slower than G=4 staged (145 vs 119 ms); IQ2_XS/IQ3_XXS G=8 and G=4
+  tie within drift, so G=4 was kept for its smaller LDS footprint.  The register G=8 arm remains
+  disabled by the launcher default.
+- **Scope**: grouped MoE only runs in `ffn_moe_chunk` when every expert is resident
+  (`g_dev_ffn_ok`).  Decode is untouched and was not re-benchmarked; long-context hybrid prefill
+  (ctx 128K/256K, 93/52 tok/s from R137) takes the per-token non-resident path and is unchanged/not
+  re-run.  Full-residency long prompts (7K-30K) were not re-run after R138; the 4K gain should carry
+  over where the chunked path is active.
+- **Gates (final tree)**: chunk 64/128/256 `--dump-logits` **bit-identical** to R137; `--verify
+  build/golden_qwen4_head10.txt` at `--prefill-chunk 8`: argmax **198**, max |dlogit| **1.152e+00**,
+  KL **5.937e-03**; `make smoke` rc 0; `r26_forward` with all goldens **549/549**.
+
+## R139 -- tile64 weight-LDS stride padding, grouped MoE bx=8 (2026-12-16)
+
+Two small follow-ups to R138, both bit-identical:
+
+- **`k_gemm_q8_tile64` weight-row padding** (`kernels/q8_gemv.hip`): the staged weight rows lived at
+  stride `LPR=4` int4, so the eight row groups in a warp all mapped to the same four LDS bank columns
+  (8-way conflicts on every `w0`/`w1`/scale read).  Padding the row stride to **5 int4**
+  from 4 (LDS 13.8 -> 15.0 KB, still two CTAs) maps the 32 lanes evenly over eight quad-columns (4-way minimum).
+  Arithmetic unchanged.  VGPR 128 -> 120; profile `tile64` **904.4 -> 879.5 ms (-24.9)**:
+  - `<2>` (qkvz + beta_alpha) 441.8 -> 425.4 ms, `<1>` (single-weight batch) 344.6 -> 336.5 ms,
+    `<5>` (attention projections + indexer) 118.0 -> 117.6 ms.
+- **Grouped MoE `bx=8` default** (`include/gfx906-qwen4/q8.hpp`, `moe_group_bx_pick`): R136 tuned the
+  register kernels to 2-3 row blocks a group.  The R138 staged kernels use only ~60 VGPRs (up to four
+  CTAs/CU where LDS fits), so `bx=8` keeps the otherwise-idle CTAs busy; it wins at every chunk size
+  on the 3664-token full-residency prompt (same R139 binary, `GFX906_QWEN4_GROUP_BX=8` vs old rule):
+  - chunk 256 (3 pairs): old 3.882/3.866/3.833 s median 3.866 vs bx8 3.859/3.835/3.845 s median
+    3.845 (-0.54%);
+  - chunk 128: 4.281 -> 4.176 s = **856 -> 877 tok/s** (-2.5%); chunk 64 (2 pairs):
+    4.902-4.931 -> 4.729-4.747 s = **743-748 -> 772-775 tok/s** (-3.4%);
+  - chunk 32: 6.323 -> 6.008 s = **580 -> 610 tok/s** (-5.0%); chunk 16: 10.191 -> 9.530 s =
+    **360 -> 384 tok/s** (-6.5%); chunk 8: 14.704 -> 12.878 s = **249 -> 285 tok/s** (-12.4%).
+    (chunks 8/16/32/128 are single paired runs; 64 and 256 are 2-3 pairs.)
+  - Profile at chunk 256: `iq3s` 663.9 -> 642.4 ms (gate 423.1, down 219.3), `iq2xxs` 119.1 -> 114.8,
+    `iq2s` 270.4 -> 272.6, `iq2xs` 101.0 -> 105.4, `iq3xxs` 103.5 -> 103.2; grouped net -19.4 ms.
+- **R139 combined result** (chunk 256, 3 interleaved pairs R138 vs R139): R138
+  3.871/3.891/3.965 s median 3.891 (946/942/924 tok/s) vs R139 **3.848/3.851/3.840 s median 3.848
+  (952/952/954 tok/s, -1.1%)**; profile total **3762.3 -> 3720.3 ms (-42.0 ms)**.
+- **Rejected in the same pass**:
+  - Lowering the `gemv_multi` chunk64 threshold from `tot >= 2048` to `>= 1024` (so the 1281-row
+    router + shared-expert group uses `k_gemm_q8_tile64<4>` instead of 32-token `tile_multi<4>`):
+    3.866 -> 3.857 s and tiles 165 -> 137 ms, but **not bit-identical** (tile_multi uses LPR=16,
+    tile64 uses LPR=4 reduction), so reverted.
+  - Replacing the stride-12 kernels' 8 scalar LDS stores with two `int4` stores during staging:
+    bit-identical but no measurable gain (group profile noise), reverted to keep the diff minimal.
+- **Scope / gates (final tree)**: only the full-residency chunked prefill path changes; decode and
+  long-context hybrid prefill (ctx 128K/256K, non-resident) are untouched and not re-run.  Gates:
+  chunk 64/128/256 `--dump-logits` **bit-identical** to R138; `--verify
+  build/golden_qwen4_head10.txt` at `--prefill-chunk 8`: argmax **198**, max |dlogit| **1.152e+00**,
+  KL **5.937e-03**; `make smoke` rc 0; `r26_forward` **549/549**.
+
+
+## R140 -- exact session prefix-state cache (2026-12-16)
+
+Real coding sessions resend a growing prompt prefix on every turn (system/repo context, prior turns,
+tool output).  R140 adds an opt-in checkpoint of the complete per-sequence state so the next run
+only prefills the new suffix; the normal single-run paths are untouched.
+
+- **CLI**: `--state-save-prompt FILE` saves right after prompt prefill; `--state-save FILE` saves at
+  the end of the run including the tokens the decode loop actually fed; `--state-load FILE` restores
+  a checkpoint whose saved token list is a prefix of the current prompt.  A missing file or a
+  non-prefix token list is a clean miss (fresh prefill with a notice), so `--state-load S --state-save
+  S` works as a chaining session command; corrupt headers/truncated bodies fail loudly.
+- **What the file carries**: per attention block the used prefix cells of the Q8 K/V cache (Q8 bytes
+  per kv head + fp16 scales, compacted to the saved token count), the QSA pooled indexer keys
+  (`N/4` blocks) and the four-slot raw-key ring; per GDN block both conv state buffers + `cur` and the
+  128x128 fp32 recurrent state per value head; block 1's PLE conv ring; the last residual vector and
+  the processed token history.  Split-attention scratch is recomputed, not saved.  The file is tied
+  to `ctx`, `NBLK`, `DIM` and the prefill chunk size, and stores a header flag for whether the QSA
+  indexer was active.
+- **Alignment / exactness**: chunked-prefill checkpoints are taken at the last multiple of
+  `max(pre_n, 4)` (chunk size and the indexer's 4-token pool boundary) at or before the requested
+  token count; the <= remainder is re-prefilled on load so the resumed suffix uses exactly the same
+  GEMM batch depths and pool grouping as a fresh full-prompt run.  With the cache flags and
+  `ctx > 2048`, the indexer is forced on even for short prompts so its pool/ring are populated for
+  later extension.  The non-chunk path restores any prefix token-count boundary.
+- **Measured** (full-residency ctx 4096, prompt `/tmp/p4080.txt` = 3664 tokens, `--prefill-chunk 256`):
+  `--state-save-prompt` takes the checkpoint at 3584 tokens (106 MB on disk); extending the prompt to
+  3667 tokens and loading that checkpoint gives **0.192 s = 19124 tok/s** prefill for the 83-token
+  suffix versus **3.882 s = 944 tok/s** for the fresh 3667-token prefill, with the decode dump
+  **bit-identical**; whole-process wall 9.773 -> 5.689 s (both include the fixed 2.2 s weight staging).
+  At ctx 4096 with the QSA indexer on, a 2051-token prompt at chunk 64 saves checkpoint **2048**;
+  extending to 2056 tokens is **bit-identical** and prefills the 8-token suffix in 0.066 vs 2.810 s.
+- **Gates / tests**:
+  - chunk 4 ctx 1024: prompt 12 extended to 20 and prompt 10 (checkpoint at 8) extended to 18 ->
+    decode dumps **bit-identical**; non-chunk prompt 12 extended to 20 and exact-prefix reuse ->
+    **bit-identical**; save-after-decode -> load -> save roundtrip **bit-identical**;
+  - ctx 4096 indexer path prompt 2051 (checkpoint 2048) extended to 2056 -> **bit-identical**;
+  - defaults unchanged: chunk 64/128/256 `--dump-logits` **bit-identical** to R139;
+    `--verify build/golden_qwen4_head10.txt` at `--prefill-chunk 8`: argmax **198**,
+    max |dlogit| **1.152e+00**, KL **5.937e-03**; `make smoke` rc 0; `r26_forward` **549/549**.
+- **Scope / caveats**: single-sequence runner only (`--batch > 1` rejects `--state-load`); the
+  checkpoint is a full raw state, not a compressed cache (~66 MB fixed GDN state plus ~10.9 KB/token
+  attention KV/scale prefix across the 10 attention layers, so long prefixes cost disk/IO
+  proportional to saved tokens); a
+  fresh full-prompt recomputation of tokens that were originally produced by the runner's decode
+  path can differ at FP-rounding level because decode and chunked prefill are already different
+  arithmetic paths in this engine, while prompt checkpoints are bit-identical by construction.
+
+## R141 -- persistent in-process session server (2026-12-16)
+
+R140's checkpoint was a file and paid a full process start (2.2 s weight staging) plus a ~100 MB disk
+round trip per turn.  R141 keeps the engine loaded and moves session checkpoints into host memory.
+
+- **Server**: `--serve PORT` (implies `--prefill-chunk 256` unless one is given), with
+  `--cache-mem-mb MB` (default 1024) and `--cache-dir DIR` for disk spill.  Endpoints: `GET /health`,
+  `POST /completion` and `POST /v1/completions`; request fields `prompt` or `ids`, `n_predict` or
+  `max_tokens`, `temperature`, `top_p`, `session` (alias `cache_key`).  Response carries `content`,
+  OpenAI-style `choices[0].text`, `tokens` and `timings`.
+- **State cache**: session snapshots reuse the R140 serialized layout through `open_memstream` /
+  `fmemopen`; a prefix hit restores the state directly from host memory (LRU eviction, optional
+  spill to `<cache-dir>/<hash>.q4state`).  Misses zero the state and start fresh.  Requests are
+  serialized on the engine stream; one request runs one session.
+- **Measured** (full-residency ctx 4096, chunk 256, `/tmp/p4080.txt` = 3664 tokens then
+  `/tmp/p4080_ext.txt` = 3667 tokens, greedy):
+  - prompt-only request (session `S`, `n_predict=1`) 3.940 s wall (prefill 3855 ms);
+  - cached extension 3667 tokens, `n_predict=4`, same session `S`: **0.215 s wall** (prefill **34 ms =
+    3 suffix tokens**, decode 63 ms), cached_tokens **3664**, generated tokens **[198, 510, 1152, 29]**;
+  - fresh same extension (session `T`): **3.957 s wall** (prefill 3835 ms, decode 47 ms), identical
+    generated tokens; **18.4x wall speedup** including state restore and new-snapshot serialization.
+  - disk-spill check with `--cache-mem-mb 1 --cache-dir /tmp/q4cache`: 69 MB `.q4state` file written
+    after the first request and the second request still reported `cached_tokens=12` with matching
+    tokens.
+- **Gates / checks**: `--verify` argmax 198 / 1.152e+00 / KL 5.937e-03; `make smoke` rc 0;
+  `r26_forward` 549/549.  Session hit/miss and disk spill tests above; cached vs fresh prompt-only
+  extension generated tokens equal.  A session snapshot taken after a multi-token decode turn is the
+  exact continuation state of that turn, but as with R140 a fresh recomputation of the generated
+  prefix can differ at FP-rounding level because decode and chunked prefill are different arithmetic
+  paths (so continuation tokens are not guaranteed identical to a fresh full-prompt run).
+
+## R142 -- decode embedding and first-token output fix (2026-12-16)
+
+The single-sequence and batch loops only called `embed_row(tokid)` while `from_prompt` was true, so
+generated tokens entered the residual as the previous token's carried residual plus PLE only.  Both
+loops now embed every token (prompt or generated) before block 0.  The single-sequence loop also now
+emits the token being fed instead of the next sampled token, so its `--tokens N` output starts with
+the first generated token (matching the server and the multi-sequence path).  State updates and
+prefill paths are unchanged: the same number of decode forwards runs, only the reported/output token
+shift and generated-token embeddings are corrected.
+
+- **Check**: with the fox prompt at ctx 1024 chunk 8, the single runner now completes
+  `The quick brown fox jumps over the lazy dog.` with the same greedy tokens as the local llama.cpp
+  `/completion` endpoint (tokens start `[198, 760, 3841, ...]`).
+- **Gates**: prompt logits unchanged: `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL
+  **5.937e-03**; `make smoke` rc 0; `r26_forward` **549/549**.  New chunk 64/128/256 `--dump-logits`
+  are bit-identical to each other; the old R139/R140 decode dump references differ because the
+  decode embedding is the intentional change.
+
+## R143 -- multi-sequence chunked prefill and batched decode (2026-12-16)
+
+`--batch N --prefill-chunk P` now schedules a P-token chunk drawn from multiple sequences, with
+each sequence carrying its own State and position.  `--prompt-file` may be repeated N times to give
+distinct prompts (otherwise all sequences share one prompt).  Dense projections, the head, and the
+grouped MoE unions read each weight once for the whole chunk; PLE, GDN recurrence, KV writes,
+attention and the indexer walk contiguous per-sequence segments.  Decode keeps N tokens in one
+batch through the same dense/head/MoE launches.
+
+- **Scheduler**: each round selects 1, 2 or 4 active sequences and a power-of-two per-sequence chunk,
+  so total depth and every segment depth are supported GEMV/chunk shapes.  Mixed arbitrary segment
+  sizes (e.g. 19 + 237) were found to produce wrong state; the power-of-two scheduler fixed that and
+  is kept as the contract.  With `--batch 3`, two sequences are paired each round while the third
+  waits for a later round (so the three sequences take different chunk boundaries; same-prompt greedy
+  bit-identity is guaranteed when all sequences share a schedule, as in the measured `--batch 2/4`
+  equal-length runs).
+- **Measured** (ctx 4096, chunk 256, greedy 8 tokens each, full residency):
+  - `--batch 4` with four copies of `/tmp/p240b.txt` (275 tokens each): prefill **1.158 s = 950 tok/s
+    aggregate**, decode **156.2 tok/s aggregate**, sequences agree (bit-identical for the same prompt).
+  - `--batch 2` with two copies of `/tmp/p2200.txt` (2199 tokens each): prefill **4.590 s = 958 tok/s
+    aggregate**, decode **91.5 tok/s aggregate**; single-sequence p2200 was 938 tok/s prefill and
+    62.1 tok/s decode, so batched decode is ~1.5x aggregate at 2 sequences and ~2.5x at 4 sequences.
+  - Distinct prompts `/tmp/p240b.txt` (275) + `/tmp/p2200.txt` (2199): both complete; the long prompt's
+    8 greedy tokens and the short prompt's first 4 match the single-sequence runs (the short prompt
+    later diverges at token 7 due to batched/prefill FP differences, while the sequences in a
+    same-prompt run agree bit-identically).
+- **Gates / scope**: single-sequence defaults above pass (`--verify`, `make smoke`, `r26_forward`,
+  chunk-64/128/256 dump equality).  `--batch N` without `--prefill-chunk` keeps the old token-by-token
+  path.  The multi-sequence path is opt-in and does not use state files; `--batch` with
+  `--state-load` remains rejected.
+
+## R144 -- continuous batching server (2026-12-16)
+
+R141 served one request at a time; R143 batched multiple sequences only from the CLI.  R144 connects
+them: the HTTP listener accepts concurrent connections, requests enter a FIFO queue, and one
+scheduler admits up to `--max-batch N` (1..4, default 4) active sessions.  Each active session owns a
+`State` pool slot and its own position/history; session cache snapshots are serialized from that
+slot (the R140/R141 layout, memory LRU + optional disk spill).
+
+- **Scheduler**: every loop iteration advances the active set:
+  - prefill round: up to 4 sessions with pending prompt tokens, chosen power-of-two (1/2/4), each
+    given a power-of-two chunk sharing one dense/MoE pass; least-progressed sessions are selected
+    first;
+  - prompt head: sessions that finish a prompt are sampled in groups of 2/4 sharing one 508 MB head
+    read (single prompt keeps the R141 `head_forward` path);
+  - decode: active decoding sessions are grouped in powers of two (1/2/4) for one batched decode
+    step per group; groups of 3 run as 2+1;
+  - a 2 ms coalescing pause when an idle server gets its first queued request lets a simultaneous
+    burst enter the same batch.  Same-session requests wait until the active session with that key
+    finishes.  Completed sessions are snapshotted into the same LRU/disk cache.
+- **Protocol**: response adds `timings.queue_ms` and `timings.total_ms`.  `json_escape` now validates
+  UTF-8 and emits `\ufffd` for bytes split mid-character by token boundaries, so JSON responses are
+  always valid UTF-8.
+- **Measured** (ctx 2048, chunk 256, max batch 4, greedy, full residency, p240b = 275 tokens):
+  - single p240b 8 tokens: wall 0.438 s (prefill 313 ms, decode 100 ms);
+  - 4 concurrent p240b requests, no session keys: wall **1.305 s** for 4 x (275 prefill + 8 decode)
+    = **~985 tok/s aggregate prefill** (1117 ms shared prefill) and **~164 tok/s aggregate decode**
+    (171 ms), **1.34x** the sequential 4-request wall (4 x 0.438 = 1.752 s); all four responses
+    agreed bit-identically;
+  - with four distinct session keys the same run takes 1.538 s wall (the extra ~0.23 s is serializing
+    four ~70 MB state snapshots before replying);
+  - 4 concurrent 12-token id prompts: wall 0.173 s, all four agree and match the single-request
+    response; 6 concurrent requests with max batch 4 queue the last two while the first four run and
+    all parse successfully.
+  - concurrent cache check with `--cache-mem-mb 1 --cache-dir /tmp/q4cache_r144`: after a 12-token
+    prime request the 69 MB `.q4state` spills to disk, and a concurrent extension with an unrelated
+    p240b request restored `cached_tokens=12` (prefill 69 ms) without blocking.
+- **Caveats**: same-prompt sequences admitted together into the same schedule agree bit-identically;
+  as in R143, a concurrent batch uses per-sequence chunks (e.g. 64) while a lone request uses 256, so
+  greedy output can differ at FP-rounding ties between the two schedules.  `--max-batch` reserves that
+  many state pools before the arena, so lower it at very long contexts if VRAM is tight.
+- **Gates**: no kernel/arithmetic changes; `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL
+  **5.937e-03**; `make smoke` rc 0; `r26_forward` **549 passed, 0 failed**.
+
+## R145 -- deferred snapshots, shared-prefix cache, mixed prefill+decode (2026-12-16)
+
+Three server-side improvements on top of R144; no model-arithmetic changes except a PLE chunk-edge fix.
+
+- **Deferred/fast snapshots**: `complete_job` builds and signals the HTTP response before serializing the
+  session state, holding the state pool until the snapshot is flushed when the next queued request
+  needs a pool or a matching prefix (so idle think time and concurrent replies do not pay the copy).
+  `serialize_state_st` now appends directly into one reserved byte vector with direct device-to-host
+  copies instead of `open_memstream` + temporary per-block buffers; the on-disk/memory layout is
+  unchanged.  Measured turn-to-turn snapshot overhead before admission dropped from ~62 ms to ~41 ms
+  at ctx 1024 (69 MB state).  Disk spill/LRU behavior is unchanged.
+- **Shared-prefix cache**: every successful completion is snapshotted, keyed by the session key when
+  present or by a content hash (`#fnv64(processed)`) otherwise.  Admission scans all cached
+  checkpoints and tries the longest token-prefix match first, so a different session (or a
+  session-less request) reuses a common system-prompt/repo prefix.  Measured: alpha primes 100 tokens
+  (prefill 148 ms), beta sends those 100 tokens plus 3 new ones and reports `cached_tokens=100`,
+  prefill 21 ms; a same-session follow-up after the deferred snapshot reports `cached_tokens=13`.
+- **Mixed prefill+decode pass**: when decode sessions and prefill sessions coexist, one engine pass
+  carries every decode token as a `k=1` segment plus arbitrary-length prompt chunks whose sum fills a
+  supported power-of-two depth (`M <= pre_n`); prefill slots are water-filled across the least
+  progressed jobs.  Dense projections, MoE unions and the head (groups of 1/2/4, with a 2+1 head for
+  3 decode jobs) are shared across the mixed batch.  This also fixed the PLE exact-GEMV tail: the
+  `nblk==64` / deep paths previously rounded a final 1-token remainder up to 2 and read one row past
+  the chunk; they now dispatch a 1-token arm.
+  - Measured: a 275-token prompt plus a 12-token prompt delayed 50 ms into its prefill: both complete
+    in **0.684 s** wall; the short sequence's 8 greedy tokens exactly match its standalone fresh run
+    (the mixed pass used an odd-length `k=7` prompt remainder); long prompt completes normally.
+  - 4 concurrent p240b requests still agree bit-identically; response wall ~1.3 s without preceding
+    snapshot flush.
+- **Gates**: `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03**; `make smoke`
+  rc 0; `r26_forward` **549 passed, 0 failed**.
+
+## R146 — MTP self-speculative decode (block 40), greedy N=2
+
+- **Loaded the model's own MTP head**: `blk.40.*` Q4_K full-attention layer + `blk.40.nextn.{eh_proj,
+  enorm,hnorm,hc_head_norm,hc_head_down,hc_head_up}` from the single GSQ-RCO file (no second mmap).
+  The block is staged outside the 40-trunk `Block` array; its experts are staged as a 41st arena block.
+  Extra VRAM: ~0.49 GB for blk.40 weights + a trunk `State` backup and a ctx-sized MTP attention state
+  (about 0.07 GB at ctx 1024).  `--mtp N` is greedy-only and needs the single-sequence chunked path
+  (`--prefill-chunk` + `--device-ffn` + `--arena`); N=2 is accepted.
+- **Prompt MTP context**: the chunked prefill captures every prompt token's trunk residual; after the
+  prompt head, MTP block 40 is run over the prompt (token + shifted residual pairs at absolute
+  positions) to fill its KV cache.  Draft steps then extend that cache with `pending_next` and the
+  draft chain; this is what took fox-prompt draft acceptance from 60% first-draft to 100% on the
+  repeated-text test and made speculation win.
+- **Verify + rollback**: before a round the trunk `State` is copied D2D to `st_bak`; the chunk
+  `[pending_next, d1]` runs through the trunk, logits are sampled once for both residuals with the
+  batched head (`head_forward_b`), and the accepted prefix is emitted.  On a first-draft misfire the
+  trunk is restored from `st_bak` and the accepted 1-token prefix is replayed; on the MTP side its
+  KV state is restored/replayed too.  **Verification uses the single-token PLE insert per token**
+  (the chunk PLE kernel has a different reduction order) — without that, greedy tokens diverged from
+  the non-MTP run even though the prompt logits were unchanged.
+- **Exactness**: `--mtp 2` greedy output is **bit-for-bit the same text as the non-MTP loop** on
+  fox (120 tokens) and `/tmp/p240b.txt` (12 and 96 tokens; 96-token decode also exercises repeated
+  accept/rollback).  `--verify build/golden_qwen4_head10.txt --prefill-chunk 8 --mtp 2`: argmax
+  **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** (identical to no-MTP).  `make smoke` rc 0.
+  N=4 was tested and is faster on fox (**143 tok/s**, 2.0× vs 71 tok/s non-MTP) but its depth-4
+  batched verify arithmetic differs from the single-token decode arithmetic on `/tmp/p240b.txt`
+  (text diverges at token ~32); it is rejected in the CLI until the depth-4 dense path is aligned.
+- **Measured** (ctx 1024, chunk 64, `--no-gather`, greedy):
+  - fox prompt (`/tmp/fox.txt`), 48 tokens: non-MTP **70.8 tok/s** (0.678 s) vs `--mtp 2`
+    **95.8 tok/s** (0.501 s) = **1.35×**; 120 tokens: 70.6 vs **~95+ tok/s** (prefill MTP init
+    included in the reported prefill time).
+  - `/tmp/p240b.txt` (275 tok), 32 tokens: non-MTP **69.3 tok/s** vs `--mtp 2` **79.6 tok/s**
+    = **1.15×**; 96 tokens: 69.2 vs 65.3 tok/s (acceptance dropped to 1.70/2, so rerun cost
+    outweighed the verify batching; MTP prefill overhead 0.418→0.443 s = +25 ms).
+  - Draft acceptance is prompt-dependent; the round print reports average kept (`1.70-1.82/2` on
+    p240b, `2.00/2` on fox).  Not yet wired into `--serve`/continuous batching or multi-sequence
+    decode; `--mtp` with `--serve`, `--batch`, temperature > 0 is rejected.

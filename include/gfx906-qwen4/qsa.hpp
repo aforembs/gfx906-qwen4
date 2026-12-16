@@ -386,4 +386,162 @@ inline void launch_qsa_expand(const int * top, const int * pool_idxs, const int 
     k_qsa_expand<<<(n + 255) / 256, 256, 0, s>>>(top, pool_idxs, tail, sel, n_top, Q.kpool, Q.tail);
 }
 
+// ---------------------------------------------------------------- R135 batched prefill indexer
+// One launch for a whole chunk instead of one per token: score (`grid.y` = token), fused exact top-512
+// (one block per token, 8-pass 64-bit radix selection over (score bits, ~index)), and block->cell
+// expansion for tokens whose position is known (tail cells are `pos, pos-1, ...`).
+template <int HEADDIM>
+__global__ void k_qsa_score_nt(const __half * __restrict__ pooled, const float * __restrict__ q,
+                               float * __restrict__ score, int T0, int max_pool, int ntok) {
+    constexpr int NH = 4, LPH = 8, PER = HEADDIM / LPH, LANES = NH * LPH, GROUPS = 256 / LANES;
+    const int z = (int)blockIdx.y;
+    const int pos = T0 + z;
+    const int n_pool = (pos + 1) / 4;
+    __shared__ float sq[NH * HEADDIM];
+    const float * qz = q + (size_t)z * (size_t)NH * HEADDIM;
+    for (int i = (int)threadIdx.x; i < NH * HEADDIM; i += (int)blockDim.x) sq[i] = qz[i];
+    __syncthreads();
+    const int lane = (int)(threadIdx.x % LANES);
+    const int grp = (int)(threadIdx.x / LANES);
+    const int head = lane % NH;
+    const int col = lane / NH;
+    const float * qh = sq + head * HEADDIM + col * PER;
+    float * sc = score + (size_t)z * (size_t)max_pool;
+    const int stride = (int)gridDim.x * GROUPS;
+    const float scale = 1.f / sqrtf((float)HEADDIM);
+    for (int b = (int)blockIdx.x * GROUPS + grp; b < n_pool; b += stride) {
+        const int4 * kp = reinterpret_cast<const int4 *>(pooled + (size_t)b * HEADDIM + col * PER);
+        int4 k0 = kp[0], k1 = kp[1];
+        const uint32_t kd[8] = {(uint32_t)k0.x, (uint32_t)k0.y, (uint32_t)k0.z, (uint32_t)k0.w,
+                                (uint32_t)k1.x, (uint32_t)k1.y, (uint32_t)k1.z, (uint32_t)k1.w};
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc += qh[2 * i] * __half2float(__ushort_as_half((unsigned short)(kd[i] & 0xffffu)));
+            acc += qh[2 * i + 1] * __half2float(__ushort_as_half((unsigned short)(kd[i] >> 16)));
+        }
+        acc += xor_bcast(acc, 4);
+        acc += xor_bcast(acc, 8);
+        acc += xor_bcast(acc, 16);
+        const float fold = fmaxf(0.f, acc) + fmaxf(0.f, xor_bcast(acc, 1)) +
+                           fmaxf(0.f, xor_bcast(acc, 2)) + fmaxf(0.f, xor_bcast(acc, 3));
+        if (head == 0) sc[b] = fold * scale;
+    }
+}
+
+__device__ inline unsigned long long qsa_key64(float v, int b) {
+    return ((unsigned long long)__float_as_uint(v) << 32) | (unsigned)(~b);
+}
+
+__global__ void k_qsa_topk_fused(const float * __restrict__ score, int * __restrict__ top,
+                                 int T0, int max_pool, int ntok) {
+    const int z = (int)blockIdx.x;
+    if (z >= ntok) return;
+    const int pos = T0 + z;
+    const int n_pool = (pos + 1) / 4;
+    const float * sc = score + (size_t)z * (size_t)max_pool;
+    __shared__ int hist[256];
+    __shared__ unsigned long long sprefix;
+    __shared__ int srem, scount;
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) { sprefix = 0; srem = 512; scount = 0; }
+    __syncthreads();
+    for (int pass = 7; pass >= 0; --pass) {
+        const int shift = pass * 8;
+        hist[tid] = 0;
+        __syncthreads();
+        for (int b = tid; b < n_pool; b += 256) {
+            const unsigned long long key = qsa_key64(sc[b], b);
+            const bool elig = (pass == 7) || ((key >> (shift + 8)) == sprefix);
+            if (elig) atomicAdd(&hist[(key >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned long long pre = sprefix;
+            const int rem = srem;
+            int above = 0, byte = 0;
+            for (int j = 255; j >= 0; --j) {
+                if (above + hist[j] >= rem) { byte = j; break; }
+                above += hist[j];
+            }
+            sprefix = (pre << 8) | (unsigned long long)byte;
+            srem = rem - above;
+        }
+        __syncthreads();
+    }
+    int * out = top + (size_t)z * 512;
+    const unsigned long long thr = sprefix;
+    extern __shared__ unsigned int sbits[];
+    const int nwords = (n_pool + 31) >> 5;
+    for (int w = tid; w < nwords; w += 256) sbits[w] = 0;
+    __syncthreads();
+    for (int b = tid; b < n_pool; b += 256) {
+        if (qsa_key64(sc[b], b) >= thr) atomicOr(&sbits[b >> 5], 1u << (b & 31));
+    }
+    __syncthreads();
+    // Emit in ascending block order: prefix-count the bitset words, then each thread writes its words'
+    // set bits in order.  This makes the selected cell list ascending (and deterministically ordered).
+    const int wpb = (nwords + 255) / 256;
+    const int w0 = tid * wpb;
+    const int w1 = w0 + wpb < nwords ? w0 + wpb : nwords;
+    int cnt = 0;
+    for (int w = w0; w < w1; ++w) cnt += __popc(sbits[w]);
+    hist[tid] = cnt;
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < 256; ++i) { const int c = hist[i]; hist[i] = acc; acc += c; }
+    }
+    __syncthreads();
+    int at = hist[tid];
+    for (int w = w0; w < w1; ++w) {
+        unsigned int mask = sbits[w];
+        while (mask) {
+            const int bit = __ffs(mask) - 1;
+            if (at < 512) out[at++] = w * 32 + bit;
+            mask &= mask - 1;
+        }
+    }
+}
+
+__global__ void k_qsa_expand_pos(const int * __restrict__ top, int * __restrict__ sel,
+                                 int T0, int max_sel) {
+    const int z = (int)blockIdx.y;
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int pos = T0 + z;
+    const int n_tail = (pos + 1) & 3;
+    int * out = sel + (size_t)z * (size_t)max_sel;
+    if (i < 2048) {
+        const int b = top[(size_t)z * 512 + (i >> 2)];
+        out[i] = b * 4 + (i & 3);
+    } else if (i < 2048 + n_tail) {
+        out[i] = pos - n_tail + 1 + (i - 2048);
+    }
+}
+
+inline void launch_qsa_score_nt(const void * pooled, const float * q, float * score, int T0,
+                                int max_pool, int ntok, hipStream_t s, const qsa_shape & Q = QSA_QWEN4) {
+    int nvis = (T0 + ntok) / 4;
+    int groups = 256 / 32;
+    int bx = (nvis + groups - 1) / groups;
+    if (bx < 1) bx = 1;
+    if (bx > 240) bx = 240;
+    dim3 grid((unsigned)bx, (unsigned)ntok);
+    k_qsa_score_nt<128><<<grid, 256, 0, s>>>((const __half *)pooled, q, score, T0, max_pool, ntok);
+}
+
+inline void launch_qsa_topk_fused(const float * score, int * top, int T0, int max_pool, int ntok,
+                                  hipStream_t s, int max_npool = 65536) {
+    const int words = (max_npool + 31) / 32;
+    k_qsa_topk_fused<<<(unsigned)ntok, 256, (size_t)words * sizeof(unsigned int), s>>>(
+        score, top, T0, max_pool, ntok);
+}
+
+inline void launch_qsa_expand_pos(const int * top, int * sel, int T0, int max_sel, int ntok,
+                                  int nsel_row, hipStream_t s) {
+    dim3 grid((unsigned)((nsel_row + 255) / 256), (unsigned)ntok);
+    k_qsa_expand_pos<<<grid, 256, 0, s>>>(top, sel, T0, max_sel);
+}
+
+
 } // namespace gfx906_qwen4

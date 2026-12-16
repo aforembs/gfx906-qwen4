@@ -483,7 +483,7 @@ void k_gemv_moe_group_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
 #pragma unroll
         for (int s = 0; s < SLOTS; ++s) {
             const int b = ll + s * LPR;
-            if (gj < ng && b < nblk) {
+            if (b < nblk) {
                 const int2 sel = assign[order[beg + gj]];
                 const int4 * ap = reinterpret_cast<const int4 *>(
                     Aq + (size_t)sel.y * nblk * QK8_0) + 2 * b;
@@ -499,6 +499,8 @@ void k_gemv_moe_group_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
         }
     }
 
+    auto run_rows = [&](auto full_c) {
+        constexpr bool FULL = decltype(full_c)::value;
     for (int r0 = (blockIdx.x * NGRP + grp) * ROWS; r0 < rows; r0 += stride * ROWS) {
 #pragma unroll 1
         for (int r = 0; r < ROWS; ++r) {
@@ -525,13 +527,16 @@ void k_gemv_moe_group_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
 #pragma unroll
-                    for (int gj = 0; gj < G; ++gj)
-                        if (gj < ng)
+                    for (int gj = 0; gj < G; ++gj) {
+                        if (FULL || gj < ng)
                             isum[gj] = __builtin_amdgcn_sdot4(w[m], aq[gj][s][m], isum[gj], false);
+                    }
                 }
 #pragma unroll
-                for (int gj = 0; gj < G; ++gj)
-                    if (gj < ng) acc[gj] += (hd * asc[gj][s] * sc) * (float)isum[gj];
+                for (int gj = 0; gj < G; ++gj) {
+                    if (!FULL && gj >= ng) continue;
+                    acc[gj] += (hd * asc[gj][s] * sc) * (float)isum[gj];
+                }
             }
 #pragma unroll
             for (int gj = 0; gj < G; ++gj) {
@@ -542,6 +547,114 @@ void k_gemv_moe_group_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
             }
         }
     }
+    };
+    if (ng == G) run_rows(std::true_type{});
+    else run_rows(std::false_type{});
+}
+
+// R138: G=8 arm with the group's activations staged in LDS instead of living in 128 registers.
+// The register arm above spills ~250-280 B at G=8 (VGPR 128) and costs 2.7x more time; staging
+// G*SLOTS*LPR Q8 blocks in a stride-12-int layout (8 values + 4 pad, 4-way bank minimum) is
+// 26.6 KB at LPR32/G8 (2 CTAs fit beside the 4 KB tables) and keeps the per-output sdot4 reduction
+// order identical to the register arm.  The staging loop only fills the `ng` active assignments.
+template <int SLOTS, int LPR, int G, int ROWS = 2>
+__global__ __launch_bounds__(256, 2)
+void k_gemv_moe_group_iq3s_lds(const iq3s_block * __restrict__ W, const int8_t * __restrict__ Aq,
+                               const __half * __restrict__ Ad, float * __restrict__ out,
+                               const int2 * __restrict__ assign, const int * __restrict__ order,
+                               const int * __restrict__ off, const int2 * __restrict__ gdesc,
+                               const int * __restrict__ ngroups, int rows, int nblk) {
+    const int gid = blockIdx.y;
+    if (gid >= ngroups[0]) return;
+    const int2 gd = gdesc[gid];
+    const int slot = gd.x, beg = gd.y;
+    const int ng = min(G, off[slot + 1] - beg);
+    constexpr int NGRP = 256 / LPR;
+    const int ll = threadIdx.x % LPR;
+    const int grp = threadIdx.x / LPR;
+    const int stride = gridDim.x * NGRP;
+
+    __shared__ uint32_t grid[IQ3S_GRID];
+    __shared__ uint2 sgn[256];
+    iq3s_build_tables(grid, sgn, threadIdx.x, blockDim.x);
+
+    extern __shared__ int8_t smem[];
+    int * s_a = reinterpret_cast<int *>(smem);       // stride 12 ints: 8 values + 4 pad, 4-way banks
+    float * s_d = reinterpret_cast<float *>(smem + (size_t)G * SLOTS * LPR * 12 * sizeof(int));
+    const int nslot = ng * SLOTS * LPR;
+    for (int i = threadIdx.x; i < nslot; i += 256) {
+        const int ll_ = i % LPR;
+        const int rest = i / LPR;
+        const int s_ = rest % SLOTS;
+        const int gj = rest / SLOTS;
+        const int b = ll_ + s_ * LPR;
+        int4 a0 = make_int4(0, 0, 0, 0), a1 = make_int4(0, 0, 0, 0);
+        float d = 0.f;
+        if (gj < ng && b < nblk) {
+            const int2 sel = assign[order[beg + gj]];
+            const int4 * ap = reinterpret_cast<const int4 *>(
+                Aq + (size_t)sel.y * nblk * QK8_0) + 2 * b;
+            a0 = ap[0]; a1 = ap[1];
+            d = __half2float(Ad[(size_t)sel.y * nblk + b]);
+        }
+        int * dst = s_a + (size_t)i * 12;
+        dst[0] = a0.x; dst[1] = a0.y; dst[2] = a0.z; dst[3] = a0.w;
+        dst[4] = a1.x; dst[5] = a1.y; dst[6] = a1.z; dst[7] = a1.w;
+        s_d[i] = d;
+    }
+    __syncthreads();
+
+    const int super_row = nblk / IQ3S_SUPER;
+    const iq3s_block * wbase = W + (size_t)slot * rows * super_row;
+
+    auto run_rows = [&](auto full_c) {
+        constexpr bool FULL = decltype(full_c)::value;
+        for (int r0 = (blockIdx.x * NGRP + grp) * ROWS; r0 < rows; r0 += stride * ROWS) {
+#pragma unroll 1
+            for (int r = 0; r < ROWS; ++r) {
+                const int row = r0 + r;
+                if (row >= rows) break;
+                const iq3s_block * wr = wbase + (size_t)row * super_row;
+                float acc[G];
+#pragma unroll
+                for (int gj = 0; gj < G; ++gj) acc[gj] = 0.f;
+#pragma unroll
+                for (int s = 0; s < SLOTS; ++s) {
+                    const int b = ll + s * LPR;
+                    if (b >= nblk) continue;
+                    const iq3s_block & blk = wr[b / IQ3S_SUPER];
+                    const int jsub = b % IQ3S_SUPER;
+                    int w[8];
+                    decode32_iq3s(blk.qs + 8 * jsub, blk.qh[jsub], blk.signs + 4 * jsub,
+                                  grid, sgn, w);
+                    const float hd = __half2float(blk.d);
+                    const float sc = iq3s_scale(blk, jsub);
+#pragma unroll
+                    for (int gj = 0; gj < G; ++gj) {
+                        if (!FULL && gj >= ng) continue;
+                        const int idx = (gj * SLOTS + s) * LPR + ll;
+                        const int4 * ap = reinterpret_cast<const int4 *>(s_a + (size_t)idx * 12);
+                        const int4 a0 = ap[0], a1 = ap[1];
+                        const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                        int isum = 0;
+#pragma unroll
+                        for (int m = 0; m < 8; ++m)
+                            isum = __builtin_amdgcn_sdot4(w[m], a[m], isum, false);
+                        acc[gj] += (hd * s_d[idx] * sc) * (float)isum;
+                    }
+                }
+#pragma unroll
+                for (int gj = 0; gj < G; ++gj) {
+                    if (gj >= ng) continue;
+                    const float v = (LPR == WAVE) ? wave_sum(acc[gj], ll)
+                               : (LPR == WAVE / 2) ? half_wave_sum(acc[gj]) : lpr_sum<LPR>(acc[gj]);
+                    if (ll == 0) out[(size_t)order[beg + gj] * (size_t)rows + row] = v;
+                }
+            }
+        }
+    };
+    if (ng == G) run_rows(std::true_type{});
+    else run_rows(std::false_type{});
 }
 
 template <int LPR, int SLOTS, int G>
@@ -549,17 +662,20 @@ inline void launch_gemv_moe_group_iq3s_arm(const void * W, const void * Aq, cons
                                            float * out, const int2 * assign, const int * order,
                                            const int * off, const int2 * gdesc, const int * ngroups,
                                            int rows, int nblk, int nassign, hipStream_t s) {
-    const int bx = moe_group_bx > 0 ? moe_group_bx : (rows >= 1024 ? 2 : 4);
-    const int gy = (moe_group_ng_max > 0 && moe_group_ng_max < nassign) ? moe_group_ng_max : nassign;
+    const int bx = moe_group_bx_pick(rows, nassign, 3, rows >= 1024 ? 2 : 4);
+    const int ngm = (G == 8) ? moe_group_ng_max8 : moe_group_ng_max;
+    const int gy = (ngm > 0 && ngm < nassign) ? ngm : nassign;
     dim3 grid(bx, gy);
-    if (G == 4)
+    if constexpr (G == 4)
         k_gemv_moe_group_iq3s<SLOTS, LPR, 4><<<grid, 256, 0, s>>>(
             (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, order, off,
             gdesc, ngroups, rows, nblk);
-    else
-        k_gemv_moe_group_iq3s<SLOTS, LPR, 8><<<grid, 256, 0, s>>>(
+    else {
+        const size_t lds = (size_t)G * SLOTS * LPR * 52;
+        k_gemv_moe_group_iq3s_lds<SLOTS, LPR, 8><<<grid, 256, lds, s>>>(
             (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, order, off,
             gdesc, ngroups, rows, nblk);
+    }
 }
 
 inline void launch_gemv_moe_group_iq3s(const void * W, const void * Aq, const void * Ad, float * out,
@@ -575,7 +691,7 @@ inline void launch_gemv_moe_group_iq3s(const void * W, const void * Aq, const vo
                                                              gdesc, ngroups, rows, nblk, nassign, s);
     };
     auto go_g = [&](auto lpr_c, auto slots_c) {
-        if (moe_group_g == 4) go(lpr_c, slots_c, std::integral_constant<int, 4>{});
+        if (moe_group_g_iq3s == 4) go(lpr_c, slots_c, std::integral_constant<int, 4>{});
         else go(lpr_c, slots_c, std::integral_constant<int, 8>{});
     };
     auto go_slots = [&](auto lpr_c) {

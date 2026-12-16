@@ -93,6 +93,19 @@ __device__ inline int dot8_ilp4(const int (&w)[8], const int (&a)[8]) {
     i3 = __builtin_amdgcn_sdot4(w[7], a[7], i3, false);
     return (i0 + i1) + (i2 + i3);
 }
+// One chain per dot: integer addition is associative mod 2^32, so bit-identical to dot8_ilp4, and in
+// the four-row tile the 32 independent dots already provide the ILP without the extra live regs.
+__device__ inline int dot8_seq(const int (&w)[8], const int (&a)[8]) {
+    int i = __builtin_amdgcn_sdot4(w[0], a[0], 0, false);
+    i = __builtin_amdgcn_sdot4(w[1], a[1], i, false);
+    i = __builtin_amdgcn_sdot4(w[2], a[2], i, false);
+    i = __builtin_amdgcn_sdot4(w[3], a[3], i, false);
+    i = __builtin_amdgcn_sdot4(w[4], a[4], i, false);
+    i = __builtin_amdgcn_sdot4(w[5], a[5], i, false);
+    i = __builtin_amdgcn_sdot4(w[6], a[6], i, false);
+    i = __builtin_amdgcn_sdot4(w[7], a[7], i, false);
+    return i;
+}
 
 // ---- the reduction, and why it is not __shfl_xor_sync
 //
@@ -2434,7 +2447,7 @@ __global__ __launch_bounds__(512, 1) void k_gemv_q8s_deep(const int8_t * __restr
                     const int4 a0 = s_alo[ai], a1 = s_ahi[ai];
                     const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
                     if constexpr (DOT4) {
-                        acc[t] += ws * s_d[(size_t)t * nb + i] * (float)dot8_ilp4(w, a);
+                        acc[t] += ws * s_d[(size_t)t * nb + i] * (float)dot8_seq(w, a);
                     } else {
                         float sub = 0.f;
 #pragma unroll
@@ -2543,7 +2556,7 @@ __global__ void k_gemv_q8s_deep_multi(GemvJobs<NJOB> J, const int8_t * __restric
                 const int4 a0 = s_alo[ai], a1 = s_ahi[ai];
                 const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
                 if constexpr (DOT4) {
-                    acc[t] += ws * s_d[(size_t)t * nblk + blk] * (float)dot8_ilp4(w, a);
+                    acc[t] += ws * s_d[(size_t)t * nblk + blk] * (float)dot8_seq(w, a);
                 } else {
                     float sub = 0.f;
 #pragma unroll
@@ -2779,7 +2792,7 @@ void k_gemm_q8_tile(const int8_t * __restrict__ Wq, const __half * __restrict__ 
                     const size_t si = (size_t)t * LPR + ll;
                     const int4 a0 = s_alo[si], a1 = s_ahi[si];
                     const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-                    acc[r][t] += ws[r] * s_d[(size_t)t * LPR + ll] * (float)dot8_ilp4(w, a);
+                    acc[r][t] += ws[r] * s_d[(size_t)t * LPR + ll] * (float)dot8_seq(w, a);
                 }
             }
         }
@@ -2821,10 +2834,18 @@ void k_gemm_q8_tile64(Tile64Jobs<NJOB> J, const int8_t * __restrict__ Aq,
                       const __half * __restrict__ Ad, int nblk) {
     constexpr int T = 64, LPR = 4, ROWS = 32;
     constexpr int NT = 256, NGRP = NT / LPR;
+    // R133: four rows a group and 8 tokens a group (acc[4][8] = the same 32 accumulators a lane had)
+    // reuse each staged activation load across four rows instead of one: the activation LDS read is
+    // 2/3 of the non-dot instructions here.  Same K-slice walk and the same LPR=4 reduction, so the
+    // per-output summation order is unchanged (bit-identical to the 1-row mapping).
+    constexpr int RR = 4, TT = 8, RCH = ROWS / RR;
+    // R139: pad the staged weight rows from LPR=4 to 5 int4 so the 8 row groups in a warp hit
+    // eight quad-columns instead of eight lanes per bank (8-way -> 4-way LDS weight reads).
+    constexpr int WSTR = 5;
     const int ll = (int)(threadIdx.x % LPR);
     const int grp = (int)(threadIdx.x / LPR);
-    const int rloc = grp & (ROWS - 1);
-    const int tg = grp / ROWS;
+    const int rc = grp & (RCH - 1);
+    const int tq = grp / RCH;
 
     int j = 0;
 #pragma unroll
@@ -2833,21 +2854,22 @@ void k_gemm_q8_tile64(Tile64Jobs<NJOB> J, const int8_t * __restrict__ Aq,
     const int xb = (int)blockIdx.x - J.boff[j];
     const int M = J.M[j];
     const int row0 = xb * ROWS;
-    const int row = row0 + rloc;
 
     extern __shared__ int8_t smem[];
     int4 * s_alo = reinterpret_cast<int4 *>(smem);                 // T * LPR
     int4 * s_ahi = s_alo + (size_t)T * LPR;
     float * s_d = reinterpret_cast<float *>(smem + (size_t)T * LPR * 32);
     int4 * s_wlo = reinterpret_cast<int4 *>(smem + (size_t)T * LPR * 36);
-    int4 * s_whi = s_wlo + ROWS * LPR;
-    float * s_wd = reinterpret_cast<float *>(s_whi + ROWS * LPR);
+    int4 * s_whi = s_wlo + ROWS * WSTR;
+    float * s_wd = reinterpret_cast<float *>(s_whi + ROWS * WSTR);
 
     const int8_t * Wq = J.wq[j];
     const __half * Wd = J.wd[j];
-    float acc[32];
+    float acc[RR][TT];
 #pragma unroll
-    for (int t = 0; t < 32; ++t) acc[t] = 0.f;
+    for (int r = 0; r < RR; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[r][t] = 0.f;
 
     for (int b0 = 0; b0 < nblk; b0 += LPR) {
         const int nb = min(LPR, nblk - b0);
@@ -2873,43 +2895,58 @@ void k_gemm_q8_tile64(Tile64Jobs<NJOB> J, const int8_t * __restrict__ Aq,
         for (int idx = (int)threadIdx.x; idx < ROWS * LPR; idx += NT) {
             const int rw = idx >> 2, l = idx & 3;
             const int rr = row0 + rw;
+            const int wi = rw * WSTR + l;
             if (rr < M && l < nb) {
                 const int blk = b0 + l;
                 const int4 * wp = reinterpret_cast<const int4 *>(Wq + (size_t)rr * nblk * QK8_0);
-                s_wlo[idx] = wp[blk];
-                s_whi[idx] = wp[nblk + blk];
-                s_wd[idx] = __half2float(Wd[(size_t)rr * nblk + blk]);
+                s_wlo[wi] = wp[blk];
+                s_whi[wi] = wp[nblk + blk];
+                s_wd[wi] = __half2float(Wd[(size_t)rr * nblk + blk]);
             } else {
-                s_wlo[idx] = make_int4(0, 0, 0, 0);
-                s_whi[idx] = make_int4(0, 0, 0, 0);
-                s_wd[idx] = 0.f;
+                s_wlo[wi] = make_int4(0, 0, 0, 0);
+                s_whi[wi] = make_int4(0, 0, 0, 0);
+                s_wd[wi] = 0.f;
             }
         }
         __syncthreads();
-        if (row < M && ll < nb) {
-            const int wi = rloc * LPR + ll;
-            const int4 w0 = s_wlo[wi], w1 = s_whi[wi];
-            const int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-            const float ws = s_wd[wi];
+        if (ll < nb) {
+            int w[RR][8];
+            float ws[RR];
 #pragma unroll
-            for (int t = 0; t < 32; ++t) {
-                const size_t si = (size_t)(tg * 32 + t) * LPR + ll;
+            for (int r = 0; r < RR; ++r) {
+                const int wi = (rc * RR + r) * WSTR + ll;
+                const int4 w0 = s_wlo[wi], w1 = s_whi[wi];
+                w[r][0] = w0.x; w[r][1] = w0.y; w[r][2] = w0.z; w[r][3] = w0.w;
+                w[r][4] = w1.x; w[r][5] = w1.y; w[r][6] = w1.z; w[r][7] = w1.w;
+                ws[r] = s_wd[wi];
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const size_t si = (size_t)(tq * TT + t) * LPR + ll;
                 const int4 a0 = s_alo[si], a1 = s_ahi[si];
                 const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-                acc[t] += ws * s_d[si] * (float)dot8_ilp4(w, a);
+                const float sd = s_d[si];
+#pragma unroll
+                for (int r = 0; r < RR; ++r)
+                    acc[r][t] += ws[r] * sd * (float)dot8_seq(w[r], a);
             }
         }
         __syncthreads();
     }
 
-    if (row < M) {
+    {
         float * out = J.out[j];
 #pragma unroll
-        for (int t = 0; t < 32; ++t) {
-            float v = acc[t];
+        for (int r = 0; r < RR; ++r) {
+            const int row = row0 + rc * RR + r;
+            if (row >= M) continue;
 #pragma unroll
-            for (int step = 1; step < LPR; step *= 2) v += __shfl_xor(v, step, LPR);
-            if (ll == 0) out[(size_t)(tg * 32 + t) * (size_t)M + row] = v;
+            for (int t = 0; t < TT; ++t) {
+                float v = acc[r][t];
+#pragma unroll
+                for (int step = 1; step < LPR; step *= 2) v += __shfl_xor(v, step, LPR);
+                if (ll == 0) out[(size_t)(tq * TT + t) * (size_t)M + row] = v;
+            }
         }
     }
 }
@@ -2918,7 +2955,7 @@ template <int NJOB>
 inline void launch_gemm_q8_tile64_multi_arm(const void * const Wq[NJOB], const void * const Wd[NJOB],
                                             float * const out[NJOB], const int M[NJOB], const void * Aq,
                                             const void * Ad, int nblk, hipStream_t s) {
-    constexpr size_t lds = (size_t)64 * 4 * 36 + (size_t)32 * 4 * 36;
+    constexpr size_t lds = (size_t)64 * 4 * 36 + (size_t)32 * 5 * 36;
     Tile64Jobs<NJOB> J;
     int total = 0;
 #pragma unroll
@@ -2940,7 +2977,8 @@ inline void launch_gemm_q8_tile64_multi(const void * const Wq[], const void * co
     if (nj == 1) launch_gemm_q8_tile64_multi_arm<1>(Wq, Wd, out, M, Aq, Ad, nblk, s);
     else if (nj == 2) launch_gemm_q8_tile64_multi_arm<2>(Wq, Wd, out, M, Aq, Ad, nblk, s);
     else if (nj == 3) launch_gemm_q8_tile64_multi_arm<3>(Wq, Wd, out, M, Aq, Ad, nblk, s);
-    else launch_gemm_q8_tile64_multi_arm<4>(Wq, Wd, out, M, Aq, Ad, nblk, s);
+    else if (nj == 4) launch_gemm_q8_tile64_multi_arm<4>(Wq, Wd, out, M, Aq, Ad, nblk, s);
+    else launch_gemm_q8_tile64_multi_arm<5>(Wq, Wd, out, M, Aq, Ad, nblk, s);
 }
 
 inline void launch_gemm_q8_tile64(const void * Wq, const void * Wd, const void * Aq, const void * Ad,
@@ -3028,7 +3066,7 @@ void k_gemm_q8_tile128(const int8_t * __restrict__ Wq, const __half * __restrict
                 const size_t si = (size_t)(tg * 32 + t) * LPR + ll;
                 const int4 a0 = s_alo[si], a1 = s_ahi[si];
                 const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-                acc[t] += ws * s_d[si] * (float)dot8_ilp4(w, a);
+                acc[t] += ws * s_d[si] * (float)dot8_seq(w, a);
             }
         }
         __syncthreads();

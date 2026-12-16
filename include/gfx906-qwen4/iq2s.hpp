@@ -454,7 +454,8 @@ void k_gemv_iq2s(const iq2s_block * __restrict__ W, const int8_t * __restrict__ 
             const int j = b % iq2s_SUPER;
             acc += __half2float(blk.d) * asc[s] * dot32_iq2s(blk, j, aq[s], grid, sgn);
         }
-        const float v = (LPR == WAVE) ? wave_sum(acc, ll) : half_wave_sum(acc);
+        const float v = (LPR == WAVE) ? wave_sum(acc, ll)
+                         : (LPR == WAVE / 2) ? half_wave_sum(acc) : lpr_sum<LPR>(acc);
         if (ll == 0) out[r] = v;
     }
 }
@@ -512,13 +513,15 @@ void k_gemv_moe_union_iq2s(const iq2s_block * __restrict__ W, const int8_t * __r
                 const int j = b % iq2s_SUPER;
                 acc += __half2float(blk.d) * asc[s] * dot32_iq2s(blk, j, aq[s], grid, sgn);
             }
-            const float v = (LPR == WAVE) ? wave_sum(acc, ll) : half_wave_sum(acc);
+            const float v = (LPR == WAVE) ? wave_sum(acc, ll)
+                         : (LPR == WAVE / 2) ? half_wave_sum(acc) : lpr_sum<LPR>(acc);
             if (ll == 0) obase[row] = v;
         }
     }
 }
 
-constexpr int iq2s_lpr_for(int nblk) { return nblk <= 96 ? WAVE / 2 : WAVE; }
+constexpr int iq2s_lpr_for(int nblk) { return nblk <= 16 ? WAVE / 4 : (nblk <= 96 ? WAVE / 2 : WAVE); }
+constexpr int iq2s_lpr_group_for(int nblk) { return nblk <= 16 ? WAVE / 4 : iq2s_lpr_for(nblk); }
 
 template <int LPR, int SLOTS>
 inline void launch_gemv_iq2s_arm(const void * W, const void * Aq, const void * Ad, float * out,
@@ -534,7 +537,9 @@ inline void launch_gemv_iq2s(const void * W, const void * Aq, const void * Ad, f
                                       nblk, iq2s_SUPER); abort(); }
     const int lpr = iq2s_lpr_for(nblk), slots = (nblk + lpr - 1) / lpr;
     if (slots > 3) { fprintf(stderr, "gemv_iq2s: nblk %d needs more than 3 slots\n", nblk); abort(); }
-    if (lpr == WAVE / 2) {
+    if (lpr == WAVE / 4) {
+        if (slots == 1)      launch_gemv_iq2s_arm<WAVE / 4, 1>(W, Aq, Ad, out, M, nblk, s);
+    } else if (lpr == WAVE / 2) {
         if (slots == 1)      launch_gemv_iq2s_arm<WAVE / 2, 1>(W, Aq, Ad, out, M, nblk, s);
         else if (slots == 2) launch_gemv_iq2s_arm<WAVE / 2, 2>(W, Aq, Ad, out, M, nblk, s);
         else                 launch_gemv_iq2s_arm<WAVE / 2, 3>(W, Aq, Ad, out, M, nblk, s);
@@ -562,7 +567,9 @@ inline void launch_gemv_moe_union_iq2s(const void * W, const void * Aq, const vo
     if (nblk % iq2s_SUPER) { fprintf(stderr, "moe_union_iq2s: nblk %d\n", nblk); abort(); }
     const int lpr = iq2s_lpr_for(nblk), slots = (nblk + lpr - 1) / lpr;
     if (slots > 3) { fprintf(stderr, "moe_union_iq2s: nblk %d\n", nblk); abort(); }
-    if (lpr == WAVE / 2) {
+    if (lpr == WAVE / 4) {
+        if (slots == 1)      launch_gemv_moe_union_iq2s_arm<WAVE / 4, 1>(W, Aq, Ad, out, assign, rows, nblk, nassign, s);
+    } else if (lpr == WAVE / 2) {
         if (slots == 1)      launch_gemv_moe_union_iq2s_arm<WAVE / 2, 1>(W, Aq, Ad, out, assign, rows, nblk, nassign, s);
         else if (slots == 2) launch_gemv_moe_union_iq2s_arm<WAVE / 2, 2>(W, Aq, Ad, out, assign, rows, nblk, nassign, s);
         else                 launch_gemv_moe_union_iq2s_arm<WAVE / 2, 3>(W, Aq, Ad, out, assign, rows, nblk, nassign, s);
@@ -620,7 +627,7 @@ void k_gemv_moe_group_iq2s(const iq2s_block * __restrict__ W, const int8_t * __r
 #pragma unroll
         for (int s = 0; s < SLOTS; ++s) {
             const int b = ll + s * LPR;
-            if (gj < ng && b < nblk) {
+            if (b < nblk) {
                 const int2 sel = assign[order[beg + gj]];
                 const int4 * ap = reinterpret_cast<const int4 *>(
                     Aq + (size_t)sel.y * nblk * QK8_0) + 2 * b;
@@ -663,19 +670,16 @@ void k_gemv_moe_group_iq2s(const iq2s_block * __restrict__ W, const int8_t * __r
                 for (int m = 0; m < 4; ++m) {
 #pragma unroll
                     for (int gj = 0; gj < G; ++gj)
-                        if (gj < ng)
-                            i0[gj] = __builtin_amdgcn_sdot4(w[m], aq[gj][s][m], i0[gj], false);
+                        i0[gj] = __builtin_amdgcn_sdot4(w[m], aq[gj][s][m], i0[gj], false);
                 }
 #pragma unroll
                 for (int m = 4; m < 8; ++m) {
 #pragma unroll
                     for (int gj = 0; gj < G; ++gj)
-                        if (gj < ng)
-                            i1[gj] = __builtin_amdgcn_sdot4(w[m], aq[gj][s][m], i1[gj], false);
+                        i1[gj] = __builtin_amdgcn_sdot4(w[m], aq[gj][s][m], i1[gj], false);
                 }
 #pragma unroll
                 for (int gj = 0; gj < G; ++gj) {
-                    if (gj >= ng) continue;
                     const float dot = 0.25f * (s0 * (float)i0[gj] + s1 * (float)i1[gj]);
                     acc[gj] += (hd * asc[gj][s]) * dot;
                 }
@@ -683,7 +687,111 @@ void k_gemv_moe_group_iq2s(const iq2s_block * __restrict__ W, const int8_t * __r
 #pragma unroll
             for (int gj = 0; gj < G; ++gj) {
                 if (gj >= ng) continue;
-                const float v = (LPR == WAVE) ? wave_sum(acc[gj], ll) : half_wave_sum(acc[gj]);
+                const float v = (LPR == WAVE) ? wave_sum(acc[gj], ll)
+                           : (LPR == WAVE / 2) ? half_wave_sum(acc[gj]) : lpr_sum<LPR>(acc[gj]);
+                if (ll == 0) out[(size_t)order[beg + gj] * (size_t)rows + row] = v;
+            }
+        }
+    }
+}
+
+// R138: staged-LDS grouped arm.  IQ2_S's 128-VGPR G=4 register kernel spills 8 B; staging in SoA int4
+// layout (32 B a block + scale) keeps VGPR ~64 at G=4 and G=8 and fits two CTAs beside the 10 KB grid
+// tables.  Arithmetic/reduction order matches the register arm.
+template <int SLOTS, int LPR, int G, int ROWS = 4>
+__global__ __launch_bounds__(256, 2)
+void k_gemv_moe_group_iq2s_lds(const iq2s_block * __restrict__ W, const int8_t * __restrict__ Aq,
+                               const __half * __restrict__ Ad, float * __restrict__ out,
+                               const int2 * __restrict__ assign, const int * __restrict__ order,
+                               const int * __restrict__ off, const int2 * __restrict__ gdesc,
+                               const int * __restrict__ ngroups, int rows, int nblk) {
+    const int gid = blockIdx.y;
+    if (gid >= ngroups[0]) return;
+    const int2 gd = gdesc[gid];
+    const int slot = gd.x, beg = gd.y;
+    const int ng = min(G, off[slot + 1] - beg);
+    constexpr int NGRP = 256 / LPR;
+    const int ll = threadIdx.x % LPR;
+    const int grp = threadIdx.x / LPR;
+    const int stride = gridDim.x * NGRP;
+
+    __shared__ uint32_t grid[2 * iq2s_GRID];
+    __shared__ uint2 sgn[256];
+    iq2s_build_grid(grid, sgn, threadIdx.x, blockDim.x);
+
+    extern __shared__ int8_t smem[];
+    int4 * s_a = reinterpret_cast<int4 *>(smem);
+    float * s_d = reinterpret_cast<float *>(smem + (size_t)G * SLOTS * LPR * 32);
+    const int nslot = ng * SLOTS * LPR;
+    for (int i = threadIdx.x; i < nslot; i += 256) {
+        const int ll_ = i % LPR;
+        const int rest = i / LPR;
+        const int s_ = rest % SLOTS;
+        const int gj = rest / SLOTS;
+        const int b = ll_ + s_ * LPR;
+        int4 a0 = make_int4(0, 0, 0, 0), a1 = make_int4(0, 0, 0, 0);
+        float d = 0.f;
+        if (gj < ng && b < nblk) {
+            const int2 sel = assign[order[beg + gj]];
+            const int4 * ap = reinterpret_cast<const int4 *>(
+                Aq + (size_t)sel.y * nblk * QK8_0) + 2 * b;
+            a0 = ap[0]; a1 = ap[1];
+            d = __half2float(Ad[(size_t)sel.y * nblk + b]);
+        }
+        const int blk_ = gj * SLOTS + s_;
+        s_a[(size_t)(2 * blk_ + 0) * LPR + ll_] = a0;
+        s_a[(size_t)(2 * blk_ + 1) * LPR + ll_] = a1;
+        s_d[(size_t)blk_ * LPR + ll_] = d;
+    }
+    __syncthreads();
+
+    const int super_row = nblk / iq2s_SUPER;
+    const iq2s_block * wbase = W + (size_t)slot * rows * super_row;
+
+    for (int r0 = (blockIdx.x * NGRP + grp) * ROWS; r0 < rows; r0 += stride * ROWS) {
+#pragma unroll 1
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = r0 + r;
+            if (row >= rows) break;
+            const iq2s_block * wr = wbase + (size_t)row * super_row;
+            float acc[G];
+#pragma unroll
+            for (int gj = 0; gj < G; ++gj) acc[gj] = 0.f;
+#pragma unroll
+            for (int s = 0; s < SLOTS; ++s) {
+                const int b = ll + s * LPR;
+                if (b >= nblk) continue;
+                const iq2s_block & blk = wr[b / iq2s_SUPER];
+                const int j = b % iq2s_SUPER;
+                int w[8];
+                decode32_iq2s(blk, j, grid, sgn, w);
+                const float hd = __half2float(blk.d);
+                const float s0 = 0.5f + (float)(blk.scales[j] & 0xF);
+                const float s1 = 0.5f + (float)(blk.scales[j] >> 4);
+#pragma unroll
+                for (int gj = 0; gj < G; ++gj) {
+                    if (gj >= ng) continue;
+                    const int blk_ = gj * SLOTS + s;
+                    const int idx = blk_ * LPR + ll;
+                    const int4 a0 = s_a[(size_t)(2 * blk_ + 0) * LPR + ll];
+                    const int4 a1 = s_a[(size_t)(2 * blk_ + 1) * LPR + ll];
+                    const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                    int i0 = 0, i1 = 0;
+#pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        i0 = __builtin_amdgcn_sdot4(w[m], a[m], i0, false);
+#pragma unroll
+                    for (int m = 4; m < 8; ++m)
+                        i1 = __builtin_amdgcn_sdot4(w[m], a[m], i1, false);
+                    const float dot = 0.25f * (s0 * (float)i0 + s1 * (float)i1);
+                    acc[gj] += (hd * s_d[idx]) * dot;
+                }
+            }
+#pragma unroll
+            for (int gj = 0; gj < G; ++gj) {
+                if (gj >= ng) continue;
+                const float v = (LPR == WAVE) ? wave_sum(acc[gj], ll)
+                           : (LPR == WAVE / 2) ? half_wave_sum(acc[gj]) : lpr_sum<LPR>(acc[gj]);
                 if (ll == 0) out[(size_t)order[beg + gj] * (size_t)rows + row] = v;
             }
         }
@@ -695,11 +803,15 @@ inline void launch_gemv_moe_group_iq2s_arm(const void * W, const void * Aq, cons
                                            float * out, const int2 * assign, const int * order,
                                            const int * off, const int2 * gdesc, const int * ngroups,
                                            int rows, int nblk, int nassign, hipStream_t s) {
-    const int gy = (moe_group_ng_max > 0 && moe_group_ng_max < nassign) ? moe_group_ng_max : nassign;
-    const dim3 grid(moe_union_bx(rows, nassign), gy);
-    k_gemv_moe_group_iq2s<SLOTS, LPR, G><<<grid, 256, 0, s>>>(
-        (const iq2s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, order, off,
-        gdesc, ngroups, rows, nblk);
+    const int ngm = (G == 8) ? moe_group_ng_max8 : moe_group_ng_max;
+    const int gy = (ngm > 0 && ngm < nassign) ? ngm : nassign;
+    const dim3 grid(moe_group_bx_pick(rows, nassign, 2), gy);
+    {
+        const size_t lds = (size_t)G * SLOTS * LPR * 36;
+        k_gemv_moe_group_iq2s_lds<SLOTS, LPR, G><<<grid, 256, lds, s>>>(
+            (const iq2s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, order, off,
+            gdesc, ngroups, rows, nblk);
+    }
 }
 
 inline void launch_gemv_moe_group_iq2s(const void * W, const void * Aq, const void * Ad, float * out,
@@ -707,13 +819,19 @@ inline void launch_gemv_moe_group_iq2s(const void * W, const void * Aq, const vo
                                        const int2 * gdesc, const int * ngroups, int rows, int nblk,
                                        int nassign, hipStream_t s) {
     if (nblk % iq2s_SUPER) { fprintf(stderr, "moe_group_iq2s: nblk %d\n", nblk); abort(); }
-    const int lpr = iq2s_lpr_for(nblk), slots = (nblk + lpr - 1) / lpr;
+    const int lpr = iq2s_lpr_group_for(nblk), slots = (nblk + lpr - 1) / lpr;
     if (slots > 3) { fprintf(stderr, "moe_group_iq2s: nblk %d\n", nblk); abort(); }
     auto go = [&](auto lpr_c, auto slots_c) {
-        launch_gemv_moe_group_iq2s_arm<decltype(lpr_c)::value, decltype(slots_c)::value, 4>(
-            W, Aq, Ad, out, assign, order, off, gdesc, ngroups, rows, nblk, nassign, s);
+        if (moe_group_g_iq2s == 8)
+            launch_gemv_moe_group_iq2s_arm<decltype(lpr_c)::value, decltype(slots_c)::value, 8>(
+                W, Aq, Ad, out, assign, order, off, gdesc, ngroups, rows, nblk, nassign, s);
+        else
+            launch_gemv_moe_group_iq2s_arm<decltype(lpr_c)::value, decltype(slots_c)::value, 4>(
+                W, Aq, Ad, out, assign, order, off, gdesc, ngroups, rows, nblk, nassign, s);
     };
-    if (lpr == WAVE / 2) {
+    if (lpr == WAVE / 4) {
+        go(std::integral_constant<int, WAVE / 4>{}, std::integral_constant<int, 1>{});
+    } else if (lpr == WAVE / 2) {
         if (slots == 1) go(std::integral_constant<int, WAVE / 2>{}, std::integral_constant<int, 1>{});
         else if (slots == 2) go(std::integral_constant<int, WAVE / 2>{}, std::integral_constant<int, 2>{});
         else go(std::integral_constant<int, WAVE / 2>{}, std::integral_constant<int, 3>{});

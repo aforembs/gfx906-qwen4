@@ -146,6 +146,31 @@ __device__ inline void iq1m_dot32(const iq1m_block & blk, int ib, const int * a,
     sum2 *= g.dl[1];
 }
 
+// R134: the `delta * sum(a)` term depends only on the activation, not on the weight.  Precompute its
+// four 8-value sums once per lane/slot (as the same two sdot4s against 0x01010101 the row loop used)
+// and reuse them across every row of the expert slab: halves the sdot count in the inner loop.
+__device__ inline void iq1m_dot32_sa(const iq1m_block & blk, int ib, const int * a,
+                                     const int * sa, const uint64_t * grid,
+                                     float & sum1, float & sum2) {
+    const iq1m_group g = iq1m_unpack(blk, ib);
+    int isum[2] = {0, 0};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int64_t gv = grid[g.idx[l]];
+        const int g0 = (int)(uint32_t)(uint64_t)gv;
+        const int g1 = (int)(uint32_t)((uint64_t)gv >> 32);
+        int acc = __builtin_amdgcn_sdot4(g0, a[2 * l + 0], 0, false);
+        acc = __builtin_amdgcn_sdot4(g1, a[2 * l + 1], acc, false);
+        isum[l < 2 ? 0 : 1] += acc;
+        const float dterm = g.delta[l] * (float)sa[l];
+        if (l < 2) sum1 += dterm; else sum2 += dterm;
+    }
+    sum1 += (float)isum[0];
+    sum2 += (float)isum[1];
+    sum1 *= g.dl[0];
+    sum2 *= g.dl[1];
+}
+
 template <int SLOTS, int LPR = WAVE>
 __global__ __launch_bounds__(256, 2)
 void k_gemv_moe_union_iq1m(const iq1m_block * __restrict__ W, const int8_t * __restrict__ Aq,
@@ -184,6 +209,19 @@ void k_gemv_moe_union_iq1m(const iq1m_block * __restrict__ W, const int8_t * __r
         asc[s] = ok ? __half2float(Ad[(size_t)sel.y * nblk + b]) : 0.f;
     }
 
+    int sag[SLOTS][4];
+    {
+        const int ones = 0x01010101;
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                int sa = __builtin_amdgcn_sdot4(aq[s][2 * l + 0], ones, 0, false);
+                sa = __builtin_amdgcn_sdot4(aq[s][2 * l + 1], ones, sa, false);
+                sag[s][l] = sa;
+            }
+        }
+    }
     for (int r0 = (blockIdx.x * NGRP + grp) * ROWS; r0 < rows; r0 += stride * ROWS) {
 #pragma unroll 1
         for (int r = 0; r < ROWS; ++r) {
@@ -197,7 +235,7 @@ void k_gemv_moe_union_iq1m(const iq1m_block * __restrict__ W, const int8_t * __r
                 if (b >= nblk) continue;
                 const iq1m_block & blk = wr[b / IQ1M_SUPER];
                 float s1 = 0.f, s2 = 0.f;
-                iq1m_dot32(blk, b % IQ1M_SUPER, aq[s], grid, s1, s2);
+                iq1m_dot32_sa(blk, b % IQ1M_SUPER, aq[s], sag[s], grid, s1, s2);
                 acc += asc[s] * (s1 + s2);
             }
             const float v = (LPR == WAVE) ? wave_sum(acc, ll) : half_wave_sum(acc);

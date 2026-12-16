@@ -125,8 +125,16 @@ inline constexpr int Q8_SOA_ALIGN = 32;
 // `nassign` assignment rows).  Set from `GFX906_QWEN4_UNION_CAP`; 0 keeps the shipped rule.
 inline int moe_union_cap = 0;
 inline int moe_group_bx = 0;            // R129: block rows per expert slot in the grouped union (0 = default)
-inline int moe_group_g = 4;             // R129: assignments per grouped union CTA
-inline int moe_group_ng_max = 0;        // R131: host upper bound on group count (grid.y)
+inline int moe_group_ng_max = 0;        // R131: host upper bound on group count (grid.y), G=4
+inline int moe_group_ng_max8 = 0;       // R138: same bound for the G=8 descriptor list
+// R138: per-format assignments a grouped CTA keeps in registers/LDS.  IQ3_S wins at G=8 (staged LDS,
+// stride 12 ints); IQ2_S and IQ2_XXS win at G=4 (staged LDS, SoA int4); IQ2_XS/IQ3_XXS tie at G=4/G=8
+// in the mixed profile and use G=4 (staged LDS, stride 12 ints) with the smaller LDS footprint.
+inline int moe_group_g_iq3s = 8;
+inline int moe_group_g_iq2s = 4;
+inline int moe_group_g_iq2xxs = 4;
+inline int moe_group_g_iq2xs = 4;
+inline int moe_group_g_iq3xxs = 4;
 
 inline int moe_union_bx(int rows, int nassign, int rows_per_iter = 4) {
     const int n = nassign > 0 ? nassign : 1;
@@ -136,6 +144,19 @@ inline int moe_union_bx(int rows, int nassign, int rows_per_iter = 4) {
     if (bx < 1) bx = 1;
     if (bx > row_blocks) bx = row_blocks;
     return bx;
+}
+
+// R136: the grouped MoE kernel wants fewer row blocks than the ungrouped union rule gives at large
+// chunks (2-3 blocks a group cut ~100 ms on the register kernels).  R139: the staged-LDS kernels
+// have ~60 VGPRs (4 CTAs/CU where LDS fits) and can use 8 row blocks a group; measured over the
+// 3664-token prompt at chunk 256/128/64/32/16/8, bx=8 beats the R136 per-format defaults in every
+// case (chunk 8 249 -> 285 tok/s, 64 743 -> 775, 256 0.5-0.6% faster).  The old dflt/small_def
+// arguments are kept for the `GFX906_QWEN4_GROUP_BX` override and call-site compatibility.
+inline int moe_group_bx_pick(int rows, int nassign, int dflt, int small_def = 0) {
+    (void)nassign; (void)dflt; (void)small_def;
+    if (moe_group_bx > 0) return moe_group_bx;
+    const int row_blocks = (rows + 3) / 4;
+    return row_blocks < 8 ? row_blocks : 8;
 }
 
 } // namespace gfx906_qwen4

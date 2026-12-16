@@ -952,6 +952,150 @@ __global__ void k_attn_split4g_q8_nt(const int8_t * __restrict__ qq, const __hal
     }
 }
 
+// R135: gathered variant of `k_attn_split4g_q8_nt_sel` -- each token reads the 2048 cells of its top-512
+// indexer blocks plus the `(pos+1)&3` unpooled tail cells, in the order the selection lists them.  Fixed
+// 16 splits (only called above 2048 cells, where the caller's rule is already 16).
+template <int NB, int GH>
+__global__ void k_attn_split4g_q8_nt_sel(const int8_t * __restrict__ qq, const __half * __restrict__ qd,
+                                         const int8_t * __restrict__ kq, const __half * __restrict__ kd,
+                                         const int8_t * __restrict__ vq, const __half * __restrict__ vd,
+                                         float * __restrict__ out, float * __restrict__ pm,
+                                         float * __restrict__ ps, float * __restrict__ pacc,
+                                         const int * __restrict__ sel, int sel_stride,
+                                         int nq, int nkv, int T0, int cstride, int nblk, float scale,
+                                         int npair) {
+    extern __shared__ float s_p[];
+    const int z = blockIdx.z;
+    const int pos = T0 + z;
+    const int nsel = 2048 + ((pos + 1) & 3);
+    const int chunk = blockIdx.y;
+    if (chunk >= 16) return;
+    const size_t ncell = (size_t)nblk * QK8_0;
+    qq   += (size_t)z * (size_t)nq * (size_t)nblk * QK8_0;
+    qd   += (size_t)z * (size_t)nq * (size_t)nblk;
+    out  += (size_t)z * (size_t)nq * ncell;
+    pm   += (size_t)z * (size_t)nq * 16;
+    ps   += (size_t)z * (size_t)nq * 16;
+    pacc += (size_t)z * (size_t)nq * 16 * ncell;
+    const int * selz = sel + (size_t)z * (size_t)sel_stride;
+
+    const int lane = (int)(threadIdx.x % WAVE);
+    const int gh = nq / nkv;
+    const int kv = (int)blockIdx.x / npair;
+    const int pair = (int)blockIdx.x % npair;
+    const int h0 = kv * gh + pair * GH;
+    const int nh = (kv * gh + gh - h0) < GH ? (kv * gh + gh - h0) : GH;
+    const int cfl = WAVE / ((int)ncell / 4);
+    const int per = (nsel + 15) / 16;
+    const int c0 = chunk * per;
+    const int c1 = c0 + per < nsel ? c0 + per : nsel;
+
+    float mx[GH];
+#pragma unroll
+    for (int i = 0; i < GH; ++i) mx[i] = -INFINITY;
+    for (int ci = c0 + lane; ci < c1; ci += WAVE) {
+        const int c = selz[ci];
+        const int8_t * kc = kq + ((size_t)kv * cstride + c) * nblk * QK8_0;
+        const __half * kdc = kd + ((size_t)kv * cstride + c) * nblk;
+        float acc[GH];
+#pragma unroll
+        for (int i = 0; i < GH; ++i) acc[i] = 0.f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int4 * bp = reinterpret_cast<const int4 *>(kc + b * QK8_0);
+            const int4 b0 = bp[0], b1 = bp[1];
+            const int k[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+            const float ks = __half2float(kdc[b]);
+            for (int i = 0; i < GH; ++i) {
+                if (i >= nh) break;
+                const int8_t * qh = qq + (size_t)(h0 + i) * nblk * QK8_0;
+                const int4 * ap = reinterpret_cast<const int4 *>(qh + b * QK8_0);
+                const int4 a0 = ap[0], a1 = ap[1];
+                const int q[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                acc[i] += ks * __half2float(qd[(size_t)(h0 + i) * nblk + b]) * (float)dot8_ilp4(k, q);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+            s_p[i * per + (ci - c0)] = acc[i] * scale;
+            mx[i] = fmaxf(mx[i], s_p[i * per + (ci - c0)]);
+        }
+    }
+    __syncthreads();
+    float m[GH], ssum[GH], sum[GH];
+#pragma unroll
+    for (int i = 0; i < GH; ++i) {
+        m[i] = 0.f; ssum[i] = 0.f; sum[i] = 0.f;
+        if (i < nh) m[i] = wave_max(mx[i], lane);
+    }
+    for (int ci = c0 + lane; ci < c1; ci += WAVE) {
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+            const float e = __expf(s_p[i * per + (ci - c0)] - m[i]);
+            s_p[i * per + (ci - c0)] = e;
+            sum[i] += e;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < GH; ++i) if (i < nh) ssum[i] = wave_sum(sum[i], lane);
+    __syncthreads();
+    const int lpr = (int)ncell / 4;
+    const int lrow = lane % lpr;
+    const int csub = lane / lpr;
+    const int d0 = lrow * 4;
+    const int vb = d0 / QK8_0;
+    const int vo = d0 % QK8_0;
+    float a[GH][4];
+#pragma unroll
+    for (int i = 0; i < GH; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[i][j] = 0.f;
+    for (int ci = c0 + csub; ci < c1; ci += cfl) {
+        const int c = selz[ci];
+        const int8_t * vc = vq + ((size_t)kv * cstride + c) * nblk * QK8_0;
+        const int v = *reinterpret_cast<const int *>(vc + vb * QK8_0 + vo);
+        const float vs = __half2float(vd[((size_t)kv * cstride + c) * nblk + vb]);
+        const float f0 = (float)(int)(signed char)(v & 0xff) * vs;
+        const float f1 = (float)(int)(signed char)((v >> 8) & 0xff) * vs;
+        const float f2 = (float)(int)(signed char)((v >> 16) & 0xff) * vs;
+        const float f3 = (float)(int)(signed char)((v >> 24) & 0xff) * vs;
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+            const float w = s_p[i * per + (ci - c0)];
+            a[i][0] += w * f0; a[i][1] += w * f1; a[i][2] += w * f2; a[i][3] += w * f3;
+        }
+    }
+    if (cfl > 1) {
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[i][j] = a[i][j] + xor_bcast(a[i][j], lpr);
+        }
+    }
+    if (csub == 0) {
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+            const int slot = (h0 + i) * 16 + chunk;
+            float * o = pacc + (size_t)slot * ncell + d0;
+            o[0] = a[i][0]; o[1] = a[i][1]; o[2] = a[i][2]; o[3] = a[i][3];
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < GH; ++i) {
+            if (i >= nh) break;
+            const int slot = (h0 + i) * 16 + chunk;
+            pm[slot] = m[i];
+            ps[slot] = ssum[i];
+        }
+    }
+}
+
 // the chunk's combine: `blockIdx.y` = the token, one block a head, same weights as k_attn_combine4
 __global__ void k_attn_combine4_nt(float * __restrict__ out, const float * __restrict__ pm,
                                    const float * __restrict__ ps, const float * __restrict__ pacc,
@@ -1639,6 +1783,45 @@ inline void launch_attn_split4g_q8_nt(const void * qq, const void * qd, const vo
     }
 #undef ATTN_GN
     dim3 cgrid(nq, ntok);
+    k_attn_combine4_nt<<<cgrid, 64, 0, s>>>(out, pm, ps, pacc, nq, ncell, T0);
+}
+
+// R135: the gathered (indexer-selected) chunk attention.  The 16-split combine is the existing
+// `k_attn_combine4_nt` with `T0 >= 2048` (every token in this path uses 16 splits).
+inline void launch_attn_split4g_q8_nt_sel(const void * qq, const void * qd, const void * kq,
+                                          const void * kd, const void * vq, const void * vd,
+                                          float * out, float * pm, float * ps, float * pacc,
+                                          const int * sel, int sel_stride, int nq, int nkv,
+                                          int T0, int ntok, int nblk, hipStream_t s, int cstride) {
+    if (ntok <= 0) return;
+    const int ncell = nblk * QK8_0;
+    const int gh = nq / nkv;
+    const int gsz = gh < 4 ? gh : 4;
+    const int npair = (gh + gsz - 1) / gsz;
+    const int per = (2051 + 15) / 16;
+    const size_t lds = sizeof(float) * (size_t)gsz * (size_t)per;
+    const float scale = 1.f / sqrtf((float)ncell);
+    dim3 grid((unsigned)(nkv * npair), 16u, (unsigned)ntok);
+#define ATTN_GNS(N, G) k_attn_split4g_q8_nt_sel<N, G><<<grid, 64, lds, s>>>( \
+        (const int8_t *)qq, (const __half *)qd, (const int8_t *)kq, (const __half *)kd, \
+        (const int8_t *)vq, (const __half *)vd, out, pm, ps, pacc, sel, sel_stride, nq, nkv, T0, \
+        cstride, nblk, scale, npair)
+    if (nblk == 4) {
+        if (gsz == 1) ATTN_GNS(4, 1);
+        else if (gsz == 2) ATTN_GNS(4, 2);
+        else if (gsz == 3) ATTN_GNS(4, 3);
+        else ATTN_GNS(4, 4);
+    } else if (nblk == 8) {
+        if (gsz == 1) ATTN_GNS(8, 1);
+        else if (gsz == 2) ATTN_GNS(8, 2);
+        else if (gsz == 3) ATTN_GNS(8, 3);
+        else ATTN_GNS(8, 4);
+    } else {
+        fprintf(stderr, "attn split4g nt sel: head nblk %d not instantiated\n", nblk);
+        abort();
+    }
+#undef ATTN_GNS
+    dim3 cgrid((unsigned)nq, (unsigned)ntok);
     k_attn_combine4_nt<<<cgrid, 64, 0, s>>>(out, pm, ps, pacc, nq, ncell, T0);
 }
 
