@@ -610,10 +610,10 @@ prefill.  P6/P7 are unchanged and still gated behind the runner.
 | P1 | single-GPU runner: dense layers, embeddings, sampler, attention, GEMV; Qwen4 8K KL < 0.01 and >= 110 tok/s | **the correctness side is whole-model and its KL is measured: at ten tokens 1.30e-02 nats (1.87e-02 bits) with the exact argmax, at one token 1.5e-03 (R71)** -- so the gate is missed by 1.3x, and the error is the KV cell's rotated-q8 format (R65/R67), not a kernel; the cache is what has to change, and R68 shows the chain saturates (three links are no worse than two) so 40 layers do not compound it. **kernels done and composed** (`r6_layer`: 0.173-0.178 ms/layer at Mini's geometry (dropped, R52), **292 us at Qwen3.8's own geometry = 67.1 tok/s (R41-R43)** and **195.1-197.8 us at Qwen4-35B-A3B's = 108-113 tok/s on the packs that file ships, R52/R53**, on the shipped expert packs after R38's rows-per-wave change, every phase against a CPU reference); **load path done** (R32/R33: mmap, every dense format decoded and diffed against llama.cpp's decoders on real rows, 18.0% read in place, 4.12 GB dequantised+packed in 1.4-1.9 s on 16 threads); **every row length runnable** (R34/R37: the 1.19 GB of K=6144/K=10240 rows at 602-632 and 372-382 GB/s, one launch, 3.1 ms/token); **KV write done and measured in place** (R35 byte-exact and round-tripped against CPU attention; R48: 3.4 us/cell with 16-byte stores, 5.1 us for 48 cells batched, in the layer's phase table and graph -- 1.8-1.9% of the Mini token, 0.29% of Qwen's); **tokenizer done** (R36: 28/28 prompts identical to llama.cpp's ids, 5.5-5.7 MB/s); **both layer classes agree with a reference forward** (R58-R61: `bench/r26_forward.hip` computes layer 0 of the real shard end to end -- attention path, both mixer passes, the router, 8 of 256 routed experts on the shipped IQ3_S/Q4_K blocks, the shared expert and the residual it hands on -- from its own bytes and compares 18 rungs / 68 values against llama.cpp's own tensor dump of the same token in 0.38 s; all 68 pass, the delta rule's returned state, the PLE gather, both grouped RMSNorms and the router's sigmoid bit-identical, the whole chained ffn mixer at 8.5e-08, and the one large number -- 0.5% on the routed experts -- the Q8_0-vs-Q8_K activation difference, i.e. the KL gate's floor rather than a kernel defect; and R61 adds the **attention layer class** -- block 3's q/k/v, the per-head RMSNorm with a broadcast gamma, the **partial NEOX rope** (a new kernel, and checked at position 1 because at position 0 the rotation is the identity), the indexer's projections, the output gate and the out projection, against a second dump with a ten-token prompt; R62 then composes the two: the last token's attention over the ten cells the **engine's own KV writer** produced, 3.6e-07 against a host decode of those bytes and 8.2e-03 against the reference, whose cache is q8_0 *and* Hadamard-rotated -- a quantisation floor, not a kernel one; R63 then closes the last composition gap a single-token dump cannot show: **ten tokens through the recurrent path with the conv window and the delta-rule state carried**, at 1e-06 on the chained arm's every position, the window bit-exact, plus a control arm that zeroes the window and is 4.79 off; 24 rungs, 227 checks, 0.70 s). R64 then composes a *layer*: rung 25 feeds the token embedding in and reads `l_last` out through 28 launches and five host ops with no dumped intermediate -- 4.8e-07 on `hc_mixed`, 6.6e-07 on the whole GDN block, the router's own top-8 exact, `ffn_out` 4.1e-03 and `l_last` **4.5e-03**, which is the per-layer composition error and the number the KL gate starts from (it is the expert packs' Q8_K-vs-Q8_0 floor, not a kernel); 25 rungs, 234 checks, 0.66 s.  R65 then does the same for the attention class: rung 26 runs block 3's attention path from `l_last-2` to `hc_combine-3` (ten tokens in order, each attended over the cells the engine's own writer had written -- the cell order is the mask), 2.4e-07 on the mixer, 8.9e-08 on the gate, 1.4e-02 at `attn_pregate` (the reference's rotated cache) and 1.6e-03..1.0e-02 on the residual, and rung 27 runs block 3's **ffn half**, which no rung had ever executed (2.4e-07 isolated, the routing set exact 10/10, `ffn_out` 3.4e-03, `l_last` 2.1e-03; chained 2.7e-03..4.0e-03).  R66 then chains two: layer 1 on layer 0's own residual, which is also the first composition of the **engram insert** -- `build_ple` is not the gather R56 verified but `res + gated + conv_out` (two BF16 projections repacked Q8, three grouped norms, a per-stream signed-sqrt gate, a dilated depthwise conv), because layer 1 is the `ple.layers` layer.  The gate is 1.3e-04, the gated value 1.1e-03, `l_last-1` **1.8e-03 isolated and 4.3e-03 two layers deep** -- the composition error does not compound, which is the number a 40-layer KL < 0.01 needed.  R67 then crosses the layer classes: **block 3 -> block 4 across ten tokens with the conv window and the delta-rule state carried** (`gdn_layer` grew a caller-owned `GdnCarry`, so the state belongs to the stream, not the function): 3.4e-03..4.2e-02 on block 4's mixer, the routing set exact, **4.5e-03..1.9e-02 on `l_last-4`** -- block 3's own residual is 4.0e-03 (its rotated 8-bit cache) and the recurrent layer multiplies it by ~5x through its norm, so a chain is as good as its worst layer times the next one's amplification, and the KL budget belongs to the KV format first.  R68 adds a third link (block 5 on block 4's own residual) and answers the question the whole P1 method rests on: **the error saturates rather than compounding** -- 4.3e-03 two recurrent layers, 1.9e-02 across the worst-cached attention block, **1.66e-02 with one more layer**.  The mechanism is `hc_norm` renormalising the residual at every layer boundary, so amplification happens only inside a layer (~3x, R64); 40 layers therefore do not cost 40 x 4.5e-03, and a KL budget is set by the KV cache's *format* (R65's 1.4e-02 at ten cells), not by chain length.  R69 carries the **engram's conv history** (4 taps x dilation 3, nine tokens of state) through layer 1 across ten tokens (3.0e-04 on the conv -- a wrong history would be ~1.0 off), closing the last per-stream state.  R70 closes the top of the graph: the **final mixer** (qwen4exp's output norm) at 7.8e-08 and the **LM head's 248320 logits** at 1.7e-02 (max abs 2.4e-01 on a 14.5 scale) **with the exact argmax and the exact ordered top-5**, so a KL budget is split evenly between the residual chain (1.7e-02, R68) and the head (1.7e-02), and neither alone can move a sampled token.  R71 then runs the **whole model**: forty blocks, ten tokens, embedding to logits, with the chain checked at `l_last-0`, -1, -3, -4 and -5 per token (2.0e-03..5.0e-02) and **KL 1.30e-02 nats (1.87e-02 bits) at the last position, argmax exact**; one token is 1.5e-03, so the growth is the KV cache's rotated q8 cell (R65) and nothing else, and **P1's 0.01 nats gate is missed by 1.3x from the cache format rather than from a kernel**.  Finding that cost one real bug (the file ships **IQ4_XS** gate|up for blk.24..39 and IQ3_S only for blk.0..23 -- NaN at exactly layer 24 -- so `moe_gate_up` now dispatches on the tensor's type and `iq.hpp` has an IQ4_XS union checked at 5.6e-09) and one harness trap (`launch_head_rmsnorm(x, w, out)` writes the batch's output into a 256-float gamma when the pair is swapped, which clobbers whatever the allocator put next: here the layer's residual, right after every other tensor had been verified).  R72 then puts the indexer at a **rejecting** context (3921 cells, 980 pools, 512 kept): the scan is 9.5e-07 against its CPU reference and **the exact selection is llama.cpp's 512 of 512** -- so PLAN R4's recall risk is not a model problem at this context, measured rather than assumed -- while the GPU top-k (`launch_qsa_topk`) gets 168 of 512 wrong, resolving a 1.1e-03 dense boundary bin by index order; that is the one kernel in the harness with a known disagreement, and P4's "top-k needs fusing" (R55) is now also "needs a third refinement round or an exact boundary pass".  Missing: the **runner itself** (scheduling, the sampler, prefill batching) and the prefill-throughput gate -- the correctness side is whole-model and its selection is context-verified |
 | P2 | MoE: router, grouped experts, 3-tier arena, planner; Qwen4 >= 100 tok/s, hit rate on its own trace | **kernels and formats complete** -- every pack either model ships has a kernel and a measured rate (R21-R30 for Qwen3.8's seven formats, **R52 for Qwen4's IQ3_S gate\|up at 245 GB/s and Q4_K down at 118 GB/s**); the tier is priced at 9.00 ms/token for Qwen3.8 (R26/R30) and its hit anchor is 0.868 (R31), while Qwen4's arena is 58% resident at 256k and has **no trace yet** (R52). Missing: the arena driven by these kernels inside a runner (the planner is a model, R14/R17/R26) |
 | P3 | the `qwen4exp` half: GDN step, QSA indexer + gather, PLE reader; Qwen4 >= 110 tok/s, KL < 0.01 | **complete:** at a rejecting context (3921 cells, 980 pools, 512 kept) the scan is 9.5e-07 and **the exact selection is llama.cpp's 512 of 512** (R72), and the kernel that produces it is exact too since R84 -- 0 of 512 at zero tolerance, one extra launch, the boundary bin ranked instead of taken in arrival order. **complete (R54-R57).** The GDN step (five kernels; 12.6 us/layer cold for a 2.10 MB state, verified to 4e-07 against llama.cpp's recurrence), the indexer (scan at 384-440 GB/s verified to 2.4e-07; top-k exact and 3x faster at 31-36 us a layer; **0.84 ms/token at 256K and 1.93 at 1M**), the PLE read (hash 1024/1024, gather bit-exact, 110-155 ns/token batched). **Every phase of a Qwen4 token now has a measured kernel and a cost** |
-| P4 | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; Qwen4 >= 110, Qwen3.8 >= 35 tok/s at 262144 | **mechanisms landed (R137-R145):** hybrid-residency chunked prefill at high ctx, exact session prefix-state cache (RAM/disk spill), deferred snapshots, shared-prefix reuse, mixed prefill+decode, continuous batching server. **Still open:** long-context residency cliff (~93 tok/s at 128K vs ~950 full residency), 256K throughput >=110 tok/s, and P7 soak/API polish. Indexer recall is measured exact at 3921 cells (R72/R84); accounting (R45/R52): Qwen4 KV 2.85 GB at 256K, 22.3 MB/step. |
-| P5 | launch-light graph, fused router/norm/residual, MMQ prefill; residual <= 7 ms, prefill >= 500 tok/s | **the graph is measured out of the critical path** (R40: a 9-launch layer as one graph 171.1-171.7 us against 172.4-173.6 dispatched, 1%; 16 tiny kernels 32.0 -> 28.5). The re-measure (R46, arms interleaved: 167.2 vs 167.3 at Mini, 234.5 vs 234.2 at Qwen) makes it 0%, so the graph is not merely out of the critical path, it is out of the ledger. The small phases are latency-bound (router 11-19 us for 0.3 MB, R39; sampler 9.5 us for 785 kB; norm 5.2-5.4 us for 18-20 kB with 2 us of that being the launch, R46), so the lever is fusion -- the router's ballot+fuse is done (R39, 1.20x at 512 experts), the norm got 1.45-1.50x by splitting the row across a block instead of a wave (R46, bytes identical) and then swallowed the residual add outright (R47: add + norm + quantise in one launch, values kept in registers across the barrier, 1.14-1.17x against the interleaved pair, bytes identical) -- so the fused-norm/residual item on this gate is done, and what is left of it is the router/norm chain |
-| P6 | batched decode B=4, MTP draft/verify; >= 95 tok/s aggregate, MTP >= 1.6x | **partly landed (R143-R146):** `--batch N --prefill-chunk P` shares dense/MoE projections (~950 tok/s aggregate prefill, ~156 tok/s aggregate decode on short prompts; `--serve --max-batch 4` continuous batching ~985 tok/s aggregate prefill / ~164 tok/s aggregate decode); `--mtp 2` block-40 self-speculative decode is exact greedy vs non-MTP and measured 1.15-1.35x on tested prompts. **Still open:** >=95 tok/s aggregate at 256K, MTP >=1.6x on code (needs better draft acceptance / depth-4 verification parity), and MTP integration into server/batch paths |
-| P7 | soak + server: 8 h, 0 leaks, OpenAI API, serve.sh | **server surface started (R141/R144/R145):** persistent in-process HTTP server with `/health`, `/completion`, `/v1/completions`, continuous batching, session cache, timings. **Still open:** SSE streaming/cancellation, OpenAI API compatibility beyond completions, 8 h leak/RSS soak, `serve.sh` drop-in integration |
+| P4 | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; Qwen4 >= 110, Qwen3.8 >= 35 tok/s at 262144 | **mechanisms landed (R137-R152):** hybrid-residency chunked prefill at high ctx, exact session prefix-state cache (async snapshots, atomic RAM/disk spill, persistent disk index), shared-prefix reuse, mixed prefill+decode, continuous batching server, SSE/cancellation/chat API. **Still open:** 256K >=95 tok/s aggregate / >=110 single (R150: 128K prefill 93->614 tok/s, decode 44->55.9; 256K prefill 52->320, decode 31.2->43.5; batch2 short fox 35.2 tok/s aggregate; ctx 256K max-batch 4 starts 6 resident+8 spare, 1M max-batch 2 rejects cleanly), full 128K/256K-token prompt blocked by 16 GB arena/KV. Indexer recall exact at 3921 cells (R72/R84); accounting: Qwen4 KV ~2.85 GB at 256K, 22.3 MB/step. |
+| P5 | launch-light graph, fused router/norm/residual, MMQ prefill; residual <= 7 ms, prefill >= 500 tok/s | **prefill numeric gate met (R153):** 4K prompt **939 tok/s**, 29.3K prompt ctx 32768 **904 tok/s** at chunk 256/full residency (R138-R139 got there from 814-840; R150 kept 4K/30K intact). **Graph/fusion:** measured out of the critical path (R40/R46; 0% graph change, router ballot+fuse R39, norm+residual fusion R46/R47). **Still open:** dense tail / per-token remainder / GDN scan vs llama.cpp (PREFILL §3: LPR16 reassociates sums, K-split stream-K unpriced), and 256K hybrid throughput (P4/P6). |
+| P6 | batched decode B=4, MTP draft/verify; >= 95 tok/s aggregate, MTP >= 1.6x | **partly landed (R143-R150):** `--batch N --prefill-chunk P` shares dense/MoE projections (~950 tok/s aggregate prefill, ~156 tok/s aggregate decode on short prompts; `--serve --max-batch 4` continuous batching ~985 tok/s aggregate prefill / ~164 tok/s aggregate decode); exact `--mtp 2|4` block-40 self-speculative decode (fox 1.91x, code 1.67x; R147/R149 QSA-indexer rollback 1.93-2.06x) wired into `--batch`/`--serve` (R148) and QSA-active contexts (R149); hybrid prefill grouping + spare LRU (R150) raises 128K/256K prefill 6.2-6.6x. **Still open:** >=95 tok/s aggregate at 256K (R150 batch2 short fox 35.2 tok/s aggregate with 137 resident), MTP throughput on low-acceptance long prompts, batched multi-sequence verify / MTP cache snapshots as optional perf follow-ups. |
+| P7 | soak + server: 8 h, 0 leaks, OpenAI API, serve.sh | **server surface landed (R141/R144/R145/R150-R152):** persistent in-process HTTP server `/health`, `/stats`, `/completion`, `/v1/completions`, `/v1/chat/completions`, `/v1/models`, continuous batching, exact bounded session cache with persistent disk metadata, SSE streaming + cancellation, structured OpenAI errors, n_predict ctx clamp. 30 s 3-client mixed soak: 213 requests, 0 errors, stable fds, +46 MB bounded cache. **Still open:** 8 h leak/RSS soak + p99 latency measurements, `serve.sh` drop-in integration/auth. |
 
 So: **P0 is complete, P1's forward pass is verified end to end on the model this box actually serves
 (R71: forty blocks, ten tokens, embedding to logits, KL 1.30e-02 nats, argmax exact), and P1-P3 are
@@ -1132,56 +1132,73 @@ miss path is real.
 6. **P6's MTP head**, untouched: `mtp-Qwen4-35B-A3B-Q8_0.gguf` is one block plus a head in a separate
    2 GB file, i.e. a new loader path and a new rung, not an extension of rung 34.
 
-## 8. Status after R146 and what is left (2026-12-16)
+## 8. Status after R153 and what is left (2026-12-20)
 
 **Landed since the R72 plan:** runner + expert arena (R78-R102), device FFN/hybrid
 residency (R86-R102), batched QSA indexer + prefill path (R109-R139), exact
 session prefix-state cache (R140), decode embedding/first-token fixes + persistent
 HTTP server (R141), fixed multi-sequence chunked prefill/batched decode (R143),
 continuous-batching server (R144), deferred snapshots + shared-prefix cache +
-mixed prefill/decode (R145), and block-40 MTP self-speculative decode `--mtp 2`
-(R146). Current gates: `r26_forward` 549/549; `--verify` argmax 198, max
-|dlogit| 1.152, KL 5.937e-03; `make smoke` rc0; chunk 64/128/256 logits
-bit-identical. Prefill ~950 tok/s full residency (3664 tok); decode ~73 tok/s
-at 4K, ~67 at 128K/256K; cached session extension 3.957 -> 0.215 s wall.
+mixed prefill/decode (R145), block-40 MTP self-speculative decode (R146-R149),
+hybrid prefill grouping + spare-expert LRU + memory-budget fixes (R150), cache v2
+(async snapshot, atomic persistent disk metadata, bounded/no-copy restore, R151),
+server productization (SSE, cancellation, chat/models/stats/errors, R152), and
+prefill re-measure confirming P5's numeric gate (R153). Current gates:
+`r26_forward` 549/549; `--verify` argmax 198, max |dlogit| 1.152, KL 5.937e-03;
+`make smoke` rc0; chunk 64/128/256 logits bit-identical. Prefill 939 tok/s at 4K
+and 904 at 29.3K full residency, 614/320 tok/s hybrid at ctx 128K/256K; single
+decode 60/55.9/43.5 tok/s at ctx 4K/128K/256K; cached session extension 3.957 ->
+0.215 s wall.
 
 **Remaining work, in priority order:**
 
-1. **MTP completion (P6).**
-   - Align depth-4 batched verification arithmetic with single-token greedy so
-     `--mtp 4` keeps exact token identity (currently fox 143 tok/s but rejected
-     because greedy can diverge on `/tmp/p240b.txt`).
-   - Improve draft acceptance on code/long prompts (current 1.70-1.82 kept/2 on
-     p240b; fox 2.00/2). Options: keep MTP KV across rounds instead of local
-     rollback/replay, check prompt-KV staging overhead at long prefill, tune
-     draft head/verify cost; target >=1.6x on code without KL regression.
-   - Wire MTP into continuous batching/server (`--serve`) with per-slot MTP state
-     and cache snapshots (or require cache rebuild on restore), plus
-     `--batch`/mixed passes; reject unsupported combos cleanly until done.
-2. **Long-context / 256K serving (P4/P6).**
-   - Close the long-context hybrid-residency cliff (~93 tok/s at 128K vs full
-     residency; experts gathered per block on misses).
-   - Reach >=95 tok/s aggregate at 256K (batching + residency); budget KV/state
-     reservations for `--max-batch 4`; verify Qwen4 256K/1M memory plan.
-   - Re-check chunk prefill throughput above 7K-30K after R137-R139.
-3. **Cache/serving v2 (R140-R145 follow-ups).**
-   - Async D2H snapshot copies / disk spill; persist disk-cache metadata across
-     restarts; bound host+cache memory under concurrency.
-   - Determinism polish: align lone vs concurrent chunk quanta if bit-stable
-     concurrency is required; document snapshot-vs-recompute FP caveat.
-4. **Server productization (P7).**
-   - SSE streaming + client cancellation; OpenAI chat/completions compatibility
-     expected by `serve.sh` clients; structured error/health behavior; 8 h soak
-     for RSS/KV stability and p99 latency.
-5. **Remaining performance (P2/P5).**
-   - Prefill still ~3x behind llama.cpp on the 4K prompt (dense tail, per-token
-     remainder, GDN scan); target P5 500 tok/s at 32K.
+1. **MTP completion (P6) — essentially done; optional follow-ups only.**
+   - ~~Exact depth-4 verification, fast GDN rollback, batch/server wiring, QSA-indexer
+     rollback/replay.~~ **DONE R147-R149** (exact token identity, 1.67-2.06x on
+     repetitive/code prompts; low acceptance on random text is content-limited).
+   - Optional: batched multi-sequence verify chunks, cached block-40 KV snapshots,
+     improving MTP throughput on low-acceptance long prompts.
+2. **Long-context / 256K serving (P4/P6) — cliff fixed, throughput target open.**
+   - ~~Close the hybrid-residency cliff.~~ **DONE R150**: grouped chunk-MoE over a
+     spare-expert LRU + memory budget repair: 7.3K prompt ctx 128K prefill 93 ->
+     614 tok/s (6.6x), decode 43.9 -> 55.9; ctx 256K prefill 52 -> 320 (6.2x),
+     decode 31.2 -> 43.5; byte-identical logits on hybrid vs full residency.
+   - ~~Budget KV/state reservations for `--max-batch 4`; verify 256K/1M memory plan.~~
+     **DONE R150** (`state_bytes` double-count fixed; unused global state pools
+     removed in server/batch; headroom includes Bmtp KV; clean VRAM guard; ctx 256K
+     max-batch 4 starts 6 resident + 8 spare, ctx 1M max-batch 1 starts 7 + 8,
+     ctx 1M max-batch 2 and 256K max-batch 4+MTP reject cleanly).
+   - ~~Re-check chunk prefill 7K-30K.~~ **DONE R150/R153**: 29.3K ctx 32768 full
+     904 tok/s; 7.3K ctx 128K/256K hybrid 614/320 tok/s.
+   - **Still open:** >=95 tok/s aggregate at 256K / >=110 single (batch2 short fox
+     at 256K is 35.2 tok/s aggregate with 137 resident; four slots at 256K leave
+     only 6 resident, so this needs KV-capacity reduction/paging or a different
+     residency/batch trade, not just grouping), and full 128K/256K-token prompt
+     support (KV+arena exceeds 16 GB).
+3. **Cache/serving v2 (R140-R151 follow-ups) — landed except determinism.**
+   - ~~Async D2H snapshots, atomic disk spill, persistent disk metadata, bounded
+     host+cache memory.~~ **DONE R151** (69.5 MB snapshot spill/restart index and
+     23-token reuse at 38.2 ms; memory capped and no-copy restore).
+   - **Still open:** determinism polish — align lone vs concurrent chunk quanta if
+     bit-stable concurrency is required; document snapshot-vs-recompute FP caveat.
+4. **Server productization (P7) — API/streaming landed, long soak open.**
+   - ~~SSE streaming + client cancellation; OpenAI chat/completions compatibility;
+     structured error/health/stats.~~ **DONE R152** (streamed text equals
+     non-stream, cancellation returns slot, 30 s 3-client soak 213 requests 0
+     errors stable fds +46 MB bounded cache).
+   - **Still open:** full 8 h leak/RSS soak + p99 latency, `serve.sh` drop-in
+     integration/auth.  (Local tests need the GPU free: only one model fits;
+     stop other servers before long runs.)
+5. **Remaining performance (P2/P5) — numeric gate met, dense tail gap remains.**
+   - ~~P5 prefill >=500 tok/s at 32K.~~ **MET R153**: 904 tok/s at 29.3K ctx 32768,
+     939 tok/s at 4K chunk 256; PREFILL §3 notes the remaining dense gap vs
+     llama.cpp (LPR16 would reassociate sums; K-split stream-K is unpriced).
    - Single-stream decode tail (~1.5 ms launch floor) is exhausted; further gains
-     come from batching/speculation and long-context expert residency.
-   - Keep regression gates pairwise (same session), no reduction-order changes,
-     and record rejected experiments in `MEASUREMENTS.md`.
+     come from batching/speculation, long-context residency, or narrower KV state.
+   - Keep regression gates pairwise (same session), no reduction-order changes in
+     verified paths, and record rejected experiments in `MEASUREMENTS.md`.
 6. **Model coverage / cleanup.**
-   - Qwen3.8-Flash-Next is still a target in this plan but untested by the
-     latest runner/server path; re-baseline before claiming it.
-   - Keep `PREFILL.md`/README current with each rung; old `/tmp/ref*.bin`
-     chunk refs must be regenerated from the current binary before reuse.
+   - Qwen3.8-Flash-Next is still a target in this plan but untested by the latest
+     runner/server path; re-baseline before claiming it.
+   - Keep `PREFILL.md`/README current with each rung; old `/tmp/ref*.bin` chunk
+     refs must be regenerated from the current binary before reuse.

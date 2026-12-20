@@ -6,6 +6,86 @@ Plan written after reading `README.md`, `PLAN.md` (§3.1.1 rules, §3.4/3.6/3.7,
 arms).  Status: plan only, nothing here is measured beyond what the R-entries already measured.
 Line numbers are as of the R114 tree.
 
+**Updated by R153 (2026-12-20):** re-measured the current tree at chunk 256: 3664-token prompt
+ctx 4096 **3.900 s = 939 tok/s** (full 256), 29320-token prompt ctx 32768 **32.446 s = 904 tok/s**
+(full 256).  P5's >=500 tok/s at 32K numeric gate is met; dense-tail / per-token remainder / GDN scan
+still leave a gap to llama.cpp, and K-split stream-K remains the unpriced dense item.  Gates unchanged:
+`verify` KL 5.937e-03 / argmax 198, chunks bit-identical, smoke rc0, `r26_forward` 549/549.
+
+**Updated by R150 (2026-12-20):** hybrid residency cliff fixed for prefill and decode on the current
+tree.  Spare expert slabs are now a KTOP-entry LRU cache across tokens, and the hybrid `ffn_half_b`
+path reads the whole chunk's router picks once per block, partitions consecutive tokens into groups
+whose distinct non-resident experts fit the spare cache, and runs each group through `ffn_moe_chunk`
+with subset activation/output offsets (no per-token router/sync; only a group that gathers a new expert
+syncs before modifying spare slots/map).  Exactness: `--dump-logits` code300 at `--arena-slabs
+256/246/200` is byte-identical (md5 `fef061b0ada91cd95695ba1672ad6986`).  Measured single-seq chunk
+256: p7.3K at ctx 128K **79.0 -> 11.935 s = 614 tok/s** (6.6x), decode 43.9 -> 55.9 tok/s; ctx 256K
+**139.9 -> 22.892 s = 320 tok/s** (6.2x), decode 31.2 -> 43.5 tok/s; 7.3K ctx 8K full unchanged
+~850; 29.3K ctx 32768 full **904 tok/s**.  Memory budget healed: `state_bytes` double-counted KV
+(4x instead of 2x); serve/batch skip unused global `st`/MTP state and headroom includes Bmtp KV; clean
+error when pools+spare exceed VRAM.  ctx 256K max-batch 4 starts (6 resident + 8 spare), ctx 1M
+max-batch 1 starts (7 + 8), ctx 1M max-batch 2 / 256K max-batch 4+mtp4 reject cleanly.  Still open:
+256K >=95 tok/s aggregate (batch2 short fox measures 35.2 tok/s aggregate with 137 resident) and
+>=110 tok/s single decode.
+
+**Updated by R151 (2026-12-20):** cache v2: snapshot serialization reserves exact payload once and
+issues async D2H copies with one sync; disk writes are temp+rename atomic; server startup scans
+`--cache-dir/*.q4state` headers/tokens/last_x into a metadata index (synthetic `@disk:<file>` keys,
+metadata cap max(64 MB, cache_mem_cap/8)); memory hits deserialize without copying bytes, disk hits
+promote into the bounded LRU when they fit; idle scheduler flushes pending snapshots.  Measured 69.5 MB
+snapshot spilled with `--cache-mem-mb 1`, restart indexed it and reused 23 tokens with 38.2 ms suffix
+prefill.
+
+**Updated by R152 (2026-12-20):** server productization: SSE streaming on completion/completions/chat,
+client-disconnect cancellation (socket poll 40 ms -> cancelled job 499, pending erased, pool freed), ChatML
+`/v1/chat/completions`, `/v1/models`, `/stats`, expanded `/health`, structured OpenAI errors, n_predict
+clamped to ctx.  Verified stream text matches non-stream, cancellation frees slot, 30 s 3-client soak
+213 requests 0 errors stable fds +46 MB bounded cache; 8 h soak open.
+
+**Updated by R149 (2026-12-17):** MTP now works with the QSA indexer active (`g_idx_on`, ctx > 2048
+and long/server/state runs).  Trunk verify always captures GDN inputs plus per-token raw indexer
+keys (`g_cap_ik`), pre-verify indexer ring and the up-to-two affected pool entries (~180 KB), and
+on reject `mtp_finish_verify` restores/replays the accepted-prefix indexer state alongside the GDN
+recurrence, so stale draft ring/pool entries cannot leak.  Block-40 Bmtp builds its indexer state
+during prompt init/draft; `mtp_draft` snapshots Bmtp ring/pool and raw keys per draft step, and
+`mtp_commit_draft_indexer` restores/replays only the accepted prefix on mismatch.  Measured ctx
+4096 chunk 256 (single-seq full residency): 3501-token repetitive prompt 60.0 -> 123.8 tok/s with
+mtp4 (2.06x, kept 4.00/4, exact); 2041-token prompt crossing pos 2048 61.0 -> 117.7 tok/s (1.93x,
+kept 4.00/4, exact); p4080 3664-token random prompt 59.9 -> 35.9 tok/s (kept 1.00/4, exact; low
+draft acceptance, prefill +57 ms); p1820 2076-token random prompt 59.9 -> 47.6 tok/s (kept 1.78/4,
+9 rounds, rerun 9 ms, exact rollback).  Server ctx4096 max-batch 1 tokens identical; batch2 ctx4096
+tokens agree and match non-MTP but MTP headroom drops residency 256 -> 247 experts/block (hybrid).
+Gates unchanged: verify KL 5.937e-03 / argmax 198, fox mtp4 exact, smoke rc 0, `r26_forward`
+549/549.
+
+**Updated by R148 (2026-12-17):** MTP wired into `--batch N` and `--serve`.  Each batch sequence
+and each server pool slot owns a block-40 MTP state; prompt residuals are captured flat during
+pure/mixed chunked prefill and `mtp_prompt_init` fills the MTP KV on prompt completion.  Server
+pure decode runs one MTP round per greedy job per scheduler iteration, non-greedy requests keep the
+batched decode path, and mixed prefill+decode passes update an MTP job's KV token-by-token with
+`mtp_block_only` so speculation resumes exactly.  MTP jobs rebuild prompts on admission (session
+snapshots are skipped/rebuild-on-restore, since the cache has no block-40 KV); single-seq
+`--state-load` with `--mtp` warns and rebuilds.  `st_bak` now stores only the 30 GDN recurrent
+states instead of all 40 blocks.  Measured full-residency: server single fox 16 tok ctx1024
+max-batch 2 decode 212.4 -> 121.1 ms with mtp4 (wall 0.303 -> 0.214 s, tokens identical); batch 2
+fox 32 tok ctx1024 aggregate decode 111.0 -> 132.4 tok/s (1.19x); batch 4 ctx512 aggregate
+159.9 -> 133.4 tok/s (sequential per-sequence rounds lose batch-4 sharing).  At ctx 1024
+max-batch 4 / batch 4, block-40 arena headroom drops residency 256 -> 246 experts/block (hybrid);
+ctx 1024 max-batch 2 and ctx 512 batch 4 stay full-resident.  Gates unchanged: verify KL
+5.937e-03 / argmax 198, smoke rc 0, `r26_forward` 549/549.
+
+**Updated by R147 (2026-12-16):** exact `--mtp 4` and GDN-only rollback.  Depth-4 verify was
+diverging from single-token greedy because `BATCH=4` took the `hc_split` K-split arm and grouped MoE;
+`g_exact_chunk` disables both in the verify chunk.  The context-sized `mtp_bak` state copy/replay is
+gone (stale KV cells past the accepted prefix are overwritten before they are read), and a draft
+mismatch now restores the 30 GDN states and replays the accepted prefix's GDN state kernels from
+captured `qkvz`/gate/beta instead of re-running 40 blocks (rerun 124 -> 4 ms on code300).  Exact token
+match on fox 120, code300 64 and p240b 96 for both `--mtp 2` and `--mtp 4`; measured fox 72.7 -> 138.6
+tok/s with mtp4 (1.91x), code300 70.1 -> 117.2 tok/s with mtp4 (1.67x, kept 3.32/4), p240b 96 tok
+72.1 -> 85.7 with mtp2 (1.19x, kept 1.70/2) and 77.6 with mtp4.  MTP prefill staging at 3664 tokens
+costs +13 ms (3.978 -> 3.991 s).  `--mtp` is rejected when the QSA indexer is active (pos >= 2048)
+and still not wired into server/batch paths.
+
 **Updated by R146 (2026-12-16):** MTP self-speculative decode (`--mtp 2`, greedy) on the GSQ-RCO
 single-file block 40 + `nextn.*` head.  Prompt residuals captured during chunk prefill populate the
 MTP KV cache; each round drafts 2 tokens, verifies a 2-token trunk chunk with a single batched head

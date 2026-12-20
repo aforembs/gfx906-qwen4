@@ -9516,3 +9516,252 @@ Three server-side improvements on top of R144; no model-arithmetic changes excep
   - Draft acceptance is prompt-dependent; the round print reports average kept (`1.70-1.82/2` on
     p240b, `2.00/2` on fox).  Not yet wired into `--serve`/continuous batching or multi-sequence
     decode; `--mtp` with `--serve`, `--batch`, temperature > 0 is rejected.
+
+## R147 — exact `--mtp 4`, no MTP-state backup, GDN-only rollback (2026-12-16)
+
+- **Depth-4 verify arithmetic aligned**: at `BATCH = 4` `gemv_batch` took the R122 K-split arm
+  (`hc_split`, `w.rows <= 320 && nblk >= 64` — `hc_attn_down`, `hc_ffn_down`, the head's 256x8192
+  mixer down) and `ffn_moe_chunk` used grouped MoE kernels for `n >= 2`; both re-associate the sum
+  relative to the single-token decode path.  `target_chunk_run` now sets `g_exact_chunk`, which
+  turns both off for the verify chunk, so the chunk reproduces single-token greedy bit for bit at
+  depth 2 and 4.  Grouped MoE on the exact chunk was measured and rejected: exact, but verify was
+  525 vs 510 ms (code300, 64 tok) and 906 vs 873 ms (p240b, 96 tok).
+- **MTP KV rollback removed**: deleted the context-sized `mtp_bak` state copy and the mismatch
+  replay.  Draft cells for accepted positions remain valid and cells past `kept` are overwritten by
+  the next round before attention reads them (position `p` only reads cells `<= p`).  At ctx 1024
+  this removes ~0.5-0.6 ms/round and ~0.07 GB VRAM (scales with context).
+- **GDN-only fast rollback**: the verify chunk captures per-token GDN inputs (`qkvz`, gate, beta)
+  and the block-1 PLE ring per token (~6 MB scratch).  On a draft mismatch only the 30 GDN recurrent
+  states are restored from `st_bak` and the accepted prefix's conv/qk-norm/step is replayed (4
+  launches/block) instead of re-running the 40-block trunk.  The fast path requires `g_idx_on ==
+  false`; with the QSA indexer active (`g_idx_on`, positions >= 2048) the old full rerun remains,
+  and at ctx 4096 on p4080 draft acceptance was 1.00/2, so `--mtp` is rejected for indexer-active
+  runs until MTP-with-indexer is fixed.
+- **Measured** (ctx 1024, chunk 64, greedy, `--no-gather`, all outputs bit-identical to non-MTP):
+  - fox 120 tok: non-MTP 72.7 tok/s; `--mtp 2` 101.3 (1.39x, kept 2.00/2); `--mtp 4` **138.6**
+    (1.91x, kept 4.00/4).
+  - code300 (825-token README prefix) 64 tok: 70.1 -> `--mtp 2` 97.3 (1.39x, kept 1.97/2) ->
+    `--mtp 4` **117.2 tok/s (1.67x)**, kept 3.32/4, rerun 4 ms (was ~124 ms).
+  - p240b 96 tok: 72.1 -> `--mtp 2` **85.7 (1.19x)**, `--mtp 4` **77.6 (1.08x)**, kept 1.70/2 and
+    2.34/4; both faster than non-MTP (R146's mtp2 was 65.3 tok/s, slower).
+  - Long-prompt MTP KV staging: p4080 (3664 tok, ctx 4096, chunk 256) prefill 3.978 s -> 3.991 s
+    with `--mtp 2` (+13 ms, ~0.3%), outputs match.
+- **Gates**: `--verify` no-MTP/mtp2/mtp4 all argmax 198, max |dlogit| 1.152e+00, KL 5.937e-03;
+  `make smoke` rc0; `r26_forward` 549/549.  CLI accepts `--mtp 2|4`; still rejected for `--serve`,
+  `--batch`, non-greedy, and indexer-active runs.
+
+## R148 — MTP in `--batch N` and `--serve` (2026-12-17)
+
+Wired the R147 exact MTP path into the batch and continuous-batching server paths; no
+model-arithmetic changes.
+
+- **Shared MTP plumbing**: `mtp_prompt_init`, `mtp_draft`, `mtp_block_only`/`mtp_forward` now take
+  the block-40 `State` vector explicitly (`mtp_state` for single-sequence, one per batch sequence,
+  one per server pool slot), and `target_chunk_run` takes the trunk `State` vector plus the rollback
+  backup. `mtp_finish_verify` centralises the accepted-prefix rollback for all three callers.
+  Prompt residuals are captured as flat row-major arrays while chunked prefill runs (single-sequence
+  prefill, `--batch` prefill, server pure prefill and mixed prefill); prompt completion runs
+  `mtp_prompt_init` into that sequence's MTP state.  Head slices are sized to
+  `max(batch_n/max_batch, mtp_k)` so a depth-4 verify has four logit slices.
+- **`--batch N --mtp 2|4`**: each sequence owns its trunk `State` and block-40 MTP `State`; after
+  the shared prompt prefill/head, each sequence runs its own speculative draft/verify rounds using
+  the exact chunk path (`target_chunk_run` + `mtp_finish_verify`), advancing only that sequence's
+  state/history and appending up to `kept` tokens (or the exact remaining tail for `n_predict`).
+  Tokens 1-5 and 32-token runs match non-MTP bit-for-bit for all sequences; greedy-only remains
+  enforced for `--batch` (`--temp > 0` rejected).
+- **`--serve --mtp 2|4`**:
+  - Admission gives each active slot its own block-40 `State`; greedy requests
+    (`temperature <= 0`) use MTP, while non-greedy requests keep the existing batched decode path.
+  - Pure decode runs one MTP round per active greedy job per scheduler iteration (the rest of the
+    batch keeps its power-of-two batched step).  Mixed prefill+decode passes keep an MTP job's
+    block-40 KV synchronised token by token (`mtp_block_only` with the old trunk residual and
+    `pos = processed.size()`) so speculation can resume after the pass without rebuilding the prompt.
+  - Cache interaction: the snapshot format has no block-40 KV, so an MTP job rebuilds its prompt
+    prefix instead of restoring a session/shared-prefix checkpoint, and its completion does not
+    enqueue a snapshot (non-MTP jobs keep the R144/R145 cache behaviour).  Single-sequence
+    `--state-load` with `--mtp` likewise warns and rebuilds.  This is the "rebuild on restore"
+    choice from PLAN §8.
+  - `--serve` accepts `--mtp` when the QSA indexer is off (`ctx <= 2048`), `--prefill-chunk >=
+    max(mtp_k, --max-batch)`, and falls back to normal decode for non-greedy requests.
+- **Rollback scratch**: `st_bak` now allocates/copies only the 30 GDN recurrent states
+  (`state_copy_recurrent`), not the 10 trunk attention caches; attention KV for accepted positions
+  needs no rollback.  This also covers the non-captured fallback (GDN restore + accepted-chunk
+  rerun).
+- **Measured** (full expert residency unless noted; greedy, ctx 1024/512, chunk 64, `--no-gather`):
+  - Server single fox prompt, 16 tokens, `--max-batch 2`, ctx 1024, 256/256 experts resident:
+    non-MTP decode **212.4 ms** (wall 0.303 s) -> mtp2 **155.7 ms** (wall 0.246 s) -> mtp4
+    **121.1 ms** (wall **0.214 s**, 1.75x decode / 1.42x wall); token lists identical across modes.
+  - Server mixed prefill+decode: a 412-token prompt plus fox(16) and hello(16) requests delayed
+    120 ms, `--max-batch 2`, ctx 1024 (256/256 resident).  Both short responses matched their
+    standalone non-MTP token lists under mtp2/mtp4; the long prompt completed normally.  Server
+    n_predict 1/2/3/4/5/8 edge cases under mtp4 matched mtp0; non-greedy requests with
+    temperature 0.7/0.5 fell back and returned 8/4 tokens.
+  - `--batch 2`, fox 32 tokens, ctx 1024, 256/256 resident: non-MTP 111.0 tok/s aggregate,
+    mtp2 98.3, mtp4 **132.4 tok/s aggregate** (1.19x); both sequences match non-MTP bit-for-bit.
+  - `--batch 4`, fox 32 tokens, ctx 512, 256/256 resident: non-MTP 159.9 tok/s aggregate vs mtp4
+    **133.4 tok/s** (0.83x).  Sequential per-sequence speculative rounds lose the batch-4
+    dense/MoE weight sharing; batch MTP is correct but not a throughput win at batch 4.
+  - Batch 4 at ctx 1024 now hits the arena headroom: block-40's expert arena plus per-slot MTP
+    state drops residency from 256 to 246 experts/block (hybrid, 96.1%), and with `--no-gather`
+    the long-prompt/hybrid path is much slower.  At ctx 1024 `--max-batch 2` (server) and ctx 512
+    batch 4 stay full-resident.  Lower `--max-batch` or raise VRAM headroom when enabling MTP at
+    long contexts; at ctx 4096 indexer-active runs still reject `--mtp`.
+- **Rejected/deferred**: serializing block-40 KV in session checkpoints was not needed for this
+  pass (rebuild-on-restore chosen); batching multiple sequences' MTP verify chunks into one engine
+  pass is left open (correctness uses per-sequence rounds).  Batched depth-4 verification across
+  sequences would need per-slot GDN capture buffers and wider head/state slices.
+- **Gates**: `--verify` no-MTP/mtp2/mtp4 unchanged (argmax **198**, max |dlogit| **1.152e+00**, KL
+  **5.937e-03**); `make smoke` rc 0; `r26_forward` **549/549**.
+
+## R149 — MTP with the QSA indexer active (2026-12-17)
+
+Removed the R147/R148 indexer-active rejection: `--mtp 2|4` now runs with the QSA indexer on
+(`g_idx_on`, ctx > 2048 and long prompts/server/state cache), in single-sequence, `--batch` and
+`--serve` paths, and remains bit-identical to non-MTP greedy at long context.
+
+- **Trunk verify rollback with QSA**: `target_chunk_run` now always enables the capture path
+  (`g_gdn_capture = true` even with `g_idx_on`).  For every trunk attention block it captures the
+  raw per-token indexer keys (`g_cap_ik`, 4x128 floats/block), the pre-verify indexer ring
+  (`g_cap_ring`, 4x128) and the up-to-two pooled-key entries the verify chunk can touch
+  (`g_cap_pool`, 2x128 halves/block).  On a draft mismatch `mtp_finish_verify` restores the GDN
+  recurrent state as before **and** restores/replays the indexer state for the accepted prefix:
+  ring + affected pool entries are restored, then the captured raw keys for positions
+  `base..base+kept-1` are re-applied through `idx_update_one`, so stale draft ring/pool entries
+  cannot leak into the next verify or QSA selection.  Buffer cost is ~180 KB total.
+- **Bmtp draft indexer consistency**: block 40 is an attention block with its own indexer weights
+  and per-slot pooled-key/ring state (already allocated by `state_init`).  `mtp_prompt_init` and
+  `mtp_block_only` therefore build/update Bmtp's indexer through the normal `attn_block_b` path
+  when `g_idx_on`.  To keep Bmtp's indexer state exact across speculative rejects, `mtp_draft`
+  snapshots Bmtp's ring + the affected pool entries and captures the raw Bmtp indexer key per draft
+  step; on mismatch `mtp_commit_draft_indexer` restores the snapshot and replays only the accepted
+  prefix's raw keys.  Bmtp KV cells past the accepted prefix continue to use the R147 rule (they
+  are overwritten before being read).
+- **Measured** (ctx 4096, chunk 256, greedy, `--no-gather`, all full 256/256 expert residency
+  single-sequence):
+  - p4080 (3664 tokens), 8 tokens: non-MTP 59.9 tok/s decode (0.133 s) vs mtp2 47.3 (kept 1.00/2)
+    and mtp4 35.9 (kept 1.00/4); text identical across all three.  This prompt's low draft
+    acceptance means the speculative overhead is visible (same 1.00 acceptance as R147's pre-guard
+    measurement).  Prefill 3.977 s -> 4.066 s (mtp2) / 4.034 s (mtp4), +57-89 ms (~1.4-2.2%) for
+    Bmtp indexer prompt init/staging.
+  - 3501-token repetitive prompt (`repeat_rep`), 16 tokens: non-MTP 60.0 tok/s (0.267 s) vs mtp4
+    **123.8 tok/s (0.129 s, 2.06x)**, kept **4.00/4**; exact match.
+  - 2041-token prompt (`repeat_204`) whose decode crosses the 2048 indexer threshold inside the
+    MTP rounds, 16 tokens: non-MTP 61.0 tok/s vs mtp4 **117.7 tok/s (1.93x)**, kept 4.00/4; exact
+    match (the verify chunk uniformly/individually switches dense<->QSA at the boundary).
+  - 2076-token random prompt (`p1820`), 16 tokens: non-MTP 59.9 tok/s vs mtp4 47.6 tok/s, kept
+    1.78/4 over 9 rounds, rerun 9 ms; exact match.  This case exercises QSA-active rollback
+    (restore/replay of trunk and Bmtp indexer state) repeatedly.
+  - Server ctx 4096 max-batch 1, p1820 8 tokens: baseline vs mtp4 token lists identical; prefill
+    2175 -> 2471 ms, decode 118 -> 140 ms (low acceptance), 256/256 full residency in both.
+  - Batch 2 ctx 4096, 2041-token prompt, 8 tokens: both sequences agree and match non-MTP
+    bit-for-bit for baseline and mtp4.  At ctx 4096 batch-2 MTP drops arena residency 256 -> 247
+    experts/block (block-40 headroom + two state pools), so with `--no-gather` the hybrid prefill
+    path is much slower; full-residency single-sequence/server run stays 256/256.
+- **Gates**: `--verify` no-MTP/mtp2/mtp4 unchanged (argmax **198**, max |dlogit| **1.152e+00**, KL
+  **5.937e-03**); short fox 32-token mtp4 matches non-MTP; `make smoke` rc 0; `r26_forward`
+  **549/549**.  `--mtp` validation still rejects non-greedy CLI/batch runs, `--prefill-chunk <
+  mtp_k`, and serve chunk < max-batch; indexer-active contexts are now accepted.  Open items stay
+  as in R148 (batched multi-sequence verify, cached block-40 KV snapshots, MTP throughput on
+  low-acceptance text).
+
+## R150 — Long-context hybrid prefill grouping, spare-expert LRU, VRAM budget (2026-12-20)
+
+Long-context hybrid residency used to pay one host sync per token per block just to read the picks,
+even when the block's spare slabs already held the needed miss; at ctx 128K that put the 7.3K prompt
+at 93 tok/s prefill vs ~850 full-residency.
+
+- **Spare slabs become a small LRU cache** (`Arena::spare_expert/spare_age`): the KTOP spare slots
+  are no longer cleared every token.  A hit in a spare slot keeps the map and data; a miss evicts the
+  least-recently-used spare not needed by the current group and gathers only the new expert.
+- **Hybrid chunk MoE grouped per block**: `ffn_half_b`'s `!g_dev_ffn_ok` path now reads the
+  whole-chunk router picks once per block (the chunk router top-k already computed them), partitions
+  consecutive tokens into groups whose union of non-resident experts fits the KTOP spare cache, and
+  runs each group through `ffn_moe_chunk(b, s, tb, gn)` (same chunk kernels, activation/output slice
+  offsets; no per-token router or per-token sync).  A group whose experts are all cached needs no
+  gather and no sync; a group that evicts/gathers syncs once before changing spare data/map.
+- **Exactness**: `--dump-logits` on code300 (6 tokens, ctx 1024, chunk 256) is byte-identical for
+  `--arena-slabs 256/246/200` (md5 `fef061b0ada91cd95695ba1672ad6986`); p4080 full vs hybrid outputs
+  identical.  Optional `GFX906_QWEN4_HYBRID_STATS=1` prints slot/hit/gather counts.
+- **Memory budget fixes**:
+  - `state_bytes` double-counted KV: it returned `4 * (ncell*QK8_0 + ncell*2)` when the actual
+    allocation is `kq+vq` (2x) plus `kd+vd` (2x), i.e. `2 * (...)`.  Fixed; server/batch headroom was
+    reserving twice the real pool size.
+  - `--serve` and `--batch N` no longer allocate the unused global single-sequence `st` / block-40
+    `mtp_state`; their per-slot pools own the KV.  Headroom now includes Bmtp's KV per slot when MTP
+    is on.  A clean error replaces the later OOM when state+headroom+spare exceed free VRAM.
+- **Measured** (single sequence, chunk 256, greedy, `--arena`, no `--no-gather`):
+  - p7.3K (7330 tokens) ctx 131072: arena **234** experts; prefill **11.935 s = 614 tok/s** (R137
+    79.003 s = 93 tok/s, **6.6x**), decode 4 tokens 0.072 s = **55.9 tok/s** (R137 43.9); 2379
+    gathers.
+  - p7.3K ctx 262144: arena **202** experts; prefill **22.892 s = 320 tok/s** (R137 139.857 s =
+    52, **6.2x**), decode **43.5 tok/s** (R137 31.2); 41935 gathers.
+  - p29.3K ctx 32768 (full 256 experts): prefill **32.446 s = 904 tok/s**, decode 59.9 tok/s.
+  - p4080 3664 tokens ctx 4096 (full 256): prefill **3.900 s = 939 tok/s**, decode 60.8 tok/s.
+  - Batch 2 short fox ctx 262144 (arena 137 resident + 8 spare): prefill 20 tokens 0.589 s = 34
+    tok/s aggregate, decode 8 tokens each 0.397 s = **35.2 tok/s aggregate**; still below the >=95
+    aggregate 256K target (the four-pool max-batch budget leaves only 6 resident experts at 256K,
+    and two slots trade residency for capacity).
+  - Feasibility: `--serve --ctx 262144 --max-batch 4` (no MTP) starts with 6 resident + 8 spare
+    (2.3%); `--ctx 1048576 --max-batch 1` starts with 7 resident + 8 spare (2.7%);
+    `--ctx 1048576 --max-batch 2` rejects cleanly (`needs 25387 MB`, 13961 MB free);
+    ctx 262144 max-batch 4 + mtp 4 rejects cleanly (`needs 15127 MB`, 14022 MB free).
+- **Gates**: `--verify` no/mtp2/mtp4 unchanged; fox mtp4 exact; batch2 mtp0/mtp2/mtp4 sequences
+  agree and match non-MTP; server mtp2 streaming tokens match non-MTP; `make smoke` rc0;
+  `r26_forward` 549/549.
+
+## R151 — Cache/serving v2: async snapshots, disk metadata, bounded cache (2026-12-20)
+
+- **Snapshot serialization** (`serialize_state_st`): computes the exact payload size first, reserves
+  the host vector once, issues `hipMemcpyAsync` device-to-host copies on the engine stream for every
+  state slab, and synchronizes once at the end (asserting the final size).  No per-slab blocking copy
+  and no vector reallocation while async destinations are live.
+- **Atomic disk snapshots**: `write_bytes_file` writes `<path>.tmp`, flushes/closes, and renames into
+  place, so a restart scan never reads a truncated `.q4state`.
+- **Persistent disk-cache metadata**: `load_disk_cache_metadata` scans `--cache-dir/*.q4state` at
+  server startup, validates the header (version/ctx/chunk/NBLK/DIM) and reads only the token list and
+  last residual (payload stays on disk), indexing each as `@disk:<file>` with a metadata cap of
+  max(64 MB, cache_mem_cap/8).  Shared-prefix lookup finds it like any in-memory session.
+- **Bounded memory / no-copy restore**: a cache hit from memory deserializes directly from
+  `MemSession::bytes` (no per-request copy); a disk hit is promoted into the memory LRU only when it
+  fits `cache_mem_cap`, then the existing LRU spill bounds host bytes.  The scheduler also flushes
+  pending snapshots when it becomes idle, so the final response's checkpoint is persisted without
+  waiting for another request.
+- **Measured**: 69.5 MB snapshot written atomically with `--cache-mem-mb 1` (forced spill); restart
+  logs `state cache: indexed 1 disk snapshot(s)`; extending the prompt reused **23 cached tokens** with
+  **38.2 ms** prefill.  30 s mixed streaming/non-streaming soak (R152) stayed at 11 fds and +46 MB
+  RSS (cache bounded).
+
+## R152 — Server productization: streaming, cancellation, OpenAI API, soak (2026-12-20)
+
+- **SSE streaming**: `/completion`, `/v1/completions`, and `/v1/chat/completions` accept
+  `"stream": true`; the request thread decodes incremental output into `data:` frames (text_completion
+  for completions, `chat.completion.chunk` deltas for chat), sends a final `finish_reason: "length"`
+  frame and `data: [DONE]`.  Verified reconstructed stream text equals the non-stream response for
+  both completions and chat (9 frames each).
+- **Client cancellation**: the request thread polls the socket every 40 ms while waiting/streaming,
+  sets `BJob::cancelled`, removes pending jobs, and wakes the scheduler; active cancelled jobs finish
+  with status 499 (no snapshot, pool returned).  Verified: closing a 200-token SSE generation after
+  2 frames leaves `active:0, queued:0` and the next request succeeds.
+- **OpenAI surface**: `/v1/chat/completions` converts `messages` (role/content, plus concatenated
+  `text` parts fallback) to ChatML (`<|im_start|>role\n...<|im_end|>\n` + assistant header);
+  `/v1/models`; `/stats`; `/health` now reports model/ctx/chunk/max_batch/mtp/active/queued/completed/
+  uptime.  Errors use OpenAI-style `{"error":{"message","type","param","code"}}` with 400/404/405/413/
+  499 statuses; generation is clamped to `ctx - prompt_tokens` so a request cannot write past KV cap.
+- **Soak**: 30 s, 3 concurrent clients, mixed stream/non-stream, 4 prompts, max-batch 2: **213
+  completed, 0 errors**, fds 11 -> 11, RSS 13939 -> 13986 MB (+46 MB, inside the 64 MB cache cap).
+  An 8 h soak remains open.
+- **Gates**: server mtp2 stream tokens match non-MTP; non-stream/chat/cancel tests all pass.
+
+## R153 — Prefill re-measure and P5 numeric gate (2026-12-20)
+
+Re-measured on the R150 tree (chunk 256, full residency, ctx as noted):
+- p4080 3664 tokens, ctx 4096: **3.900 s = 939 tok/s** prefill, 60.8 tok/s decode.
+- p29.3K (29320 tokens), ctx 32768: **32.446 s = 904 tok/s** prefill, 59.9 tok/s decode.
+- p7.3K at ctx 131072/262144 hybrid: **614 / 320 tok/s** prefill, **55.9 / 43.5 tok/s** decode
+  (R150 above).
+
+P5's numeric prefill gate (>=500 tok/s at 32K) is therefore met at **904 tok/s** on 29.3K tokens
+(and 939 tok/s on 4K); the remaining gap to llama.cpp on dense tails / per-token remainder / GDN scan
+is unaddressed and the K-split stream-K tile stays the unpriced dense item.  No arithmetic or chunk
+schedule change in this round.  All regression gates remain green (`verify` KL 5.937e-03 / argmax 198,
+chunks bit-identical, smoke rc0, `r26_forward` 549/549).

@@ -3,31 +3,52 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R146);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R153);
 `PREFILL.md` is the prefill/serving plan.
 
-## Status (R146)
+## Status (R153)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
   argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** nats.
-- **Prefill**: chunked shared-state prefill, **~950 tok/s** on the 3664-token
-  prompt at full expert residency (ctx 4096, chunk 256); repeated chunks
-  64/128/256 produce bit-identical logits.
-- **Decode**: device FFN + expert arena + hybrid residency; **~73 tok/s** at
-  4K, ~67 at 128K/256K (model-dependent; full residency at 4K-32K).
+- **Prefill**: chunked shared-state prefill, **939 tok/s** on the 3664-token
+  prompt (ctx 4096) and **904 tok/s** on 29.3K tokens (ctx 32768) at full
+  residency; repeated chunks 64/128/256 produce bit-identical logits.  Long
+  context hybrid prefill now groups consecutive tokens into chunk-MoE groups
+  over a spare-expert LRU cache: 7.3K prompt at ctx 128K **614 tok/s** (was
+  93, 6.6x), ctx 256K **320 tok/s** (was 52, 6.2x), logits byte-identical.
+- **Decode**: device FFN + expert arena + hybrid residency; **~60 tok/s** at
+  4K-32K, **55.9 tok/s** at ctx 128K, **43.5 tok/s** at ctx 256K (single-seq,
+  model-dependent).  VRAM budget fixed (`state_bytes` 2x overcount removed,
+  server/batch no longer reserve unused global KV; clean error when
+  ctx/batch/MTP pools + spare slabs do not fit; ctx 1M max-batch 1 starts with
+  7 resident + 8 spare, max-batch 2 rejects cleanly).
 - **Serving**: persistent HTTP server (`--serve`) with continuous batching
-  (`--max-batch 4`), exact session prefix cache (RAM + optional disk spill),
-  deferred snapshots, cross-session shared-prefix reuse, and mixed
-  prefill+decode passes. Cached 3664-token extension: 3.957 s -> **0.215 s** wall.
+  (`--max-batch 4`), exact session prefix cache (async snapshot copies, atomic
+  RAM/disk spill, disk metadata indexed across restarts, shared-prefix reuse,
+  bounded memory), mixed prefill+decode passes, SSE streaming with client
+  cancellation, OpenAI `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
+  structured error/health/stats. Cached 3664-token extension: 3.957 s ->
+  **0.215 s** wall; 30 s soak 213 requests / 0 errors / stable fds (8 h soak
+  still open).
 - **Multi-sequence / batch**: `--batch N --prefill-chunk P` shares dense/MoE
   projections across sequences (~950 tok/s aggregate prefill, ~156 tok/s
   aggregate decode at batch 4 on short prompts); power-of-two schedules.
-- **Speculative decode**: `--mtp 2` uses the model's own block-40 MTP head
-  (Q4_K) with prompt KV capture, 2-token draft/verify, and rollback.
-  Greedy output matches non-MTP bit-for-bit; measured **1.15-1.35x** decode
-  speedup depending on prompt acceptance (rejected if not greedy or on
-  server/batch paths).
+- **Speculative decode**: `--mtp 2|4` uses the model's own block-40 MTP head
+  (Q4_K) with prompt KV capture, draft/verify (exact single-token arithmetic
+  at both depths), and GDN-only rollback on mismatch. Greedy output matches
+  non-MTP bit-for-bit; measured **1.39-1.67x** on a README/code prompt
+  (mtp2/mtp4) and **1.91x** with mtp4 on the repeated fox prompt; p240b 96 tok
+  is 1.19x with mtp2 (1.08x mtp4). Wired into `--batch N` (per-sequence
+  states, exact, sequential rounds) and `--serve` (per-slot MTP state, mixed
+  pass KV sync; greedy requests speculate, non-greedy fall back; MTP jobs
+  rebuild prompts instead of restoring session snapshots). Works with the QSA
+  indexer active (ctx > 2048 / long prompts): trunk verify rollback restores
+  and replays indexer ring/pool state, and block-40 draft indexer state is
+  snapshotted/replayed on rejects; measured 2.06x on a 3501-token repetitive
+  prompt and 1.93x on a 2041-token prompt crossing the indexer threshold, both
+  exact. Rejected for non-greedy `--batch`/single runs and `--prefill-chunk`
+  below `mtp_k` (plus serve chunk below max-batch).
 
 ## Build
 
@@ -105,7 +126,7 @@ Key flags:
 - `--prefill-chunk 2|4|8|16|32|64|128|256`, `--batch N` (1-4)
 - `--serve PORT`, `--max-batch N`, `--cache-mem-mb MB`, `--cache-dir DIR`
 - `--state-save-prompt FILE`, `--state-save FILE`, `--state-load FILE`
-- `--mtp 2`, `--verify GOLDEN`, `--dump-logits FILE`, `--profile`, `--trace FILE`
+- `--mtp 2|4`, `--verify GOLDEN`, `--dump-logits FILE`, `--profile`, `--trace FILE`
 
 ## Layout
 
