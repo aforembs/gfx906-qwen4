@@ -425,6 +425,16 @@ struct State {
     __half * kd = nullptr, * vd = nullptr;
     __half * ik_pool = nullptr;                    // R135: pooled indexer keys (128 halves a block)
     float * ik_ring = nullptr;                     // last 4 raw indexer keys, slot = pos & 3
+    bool kv_host = false;                          // R154: kq/kd/vq/vd are pinned host memory
+    // R154: direct-mapped hot block cache for host KV (only when kv_host); see hot_gather below.
+    int hot_nb = 0;
+    int * hot_tag = nullptr;
+    int8_t * hot_kq = nullptr, * hot_vq = nullptr;
+    __half * hot_kd = nullptr, * hot_vd = nullptr;
+    // R154: VRAM mirror of the first min(cap,2048) cells so dense attention never reads host KV.
+    int mir_cap = 0;
+    int8_t * mir_kq = nullptr, * mir_vq = nullptr;
+    __half * mir_kd = nullptr, * mir_vd = nullptr;
     // (the padded KV copies pkq/pvq/pkd/pvd are gone: R115 -- the attention kernel takes the cache's
     // cell stride, so the prefix is never duplicated)
     float * pm = nullptr, * ps = nullptr, * pacc = nullptr;
@@ -462,6 +472,12 @@ static __half * g_cap_pool = nullptr;     // [NBLK][2][128] pre-verify pool entr
 static float * g_rep_ik_raw = nullptr;    // [4][128] Bmtp accepted raw keys for replay
 static std::vector<std::vector<std::vector<float>>> g_ring_hist;
 
+// R154: host-resident KV tier for long contexts.  The QSA indexer only reads its 2051 selected cells
+// per step (22.3 MB over 10 layers), so the full KV arrays can live in pinned host memory while the
+// pooled indexer keys and GDN recurrence stay in VRAM.  That frees 2.85 GB per 256K slot for the
+// expert arena and makes 128K/256K batch/server pools fit.  Device kernels access the pinned arrays
+// directly (mapped host memory); auto-on at ctx >= 131072, overridable with GFX906_QWEN4_HOST_KV.
+static bool g_host_kv = false;
 // the bytes `state_init` will ask for, without asking for them (R105: the batch reserves its state before
 // the arena decides how much it can hold)
 static size_t state_bytes(const Block & b, int cap) {
@@ -477,15 +493,75 @@ static size_t state_bytes(const Block & b, int cap) {
     }
     return 2 * sizeof(float) * (size_t)D.conv_state_floats() + sizeof(float) * (size_t)D.state_floats();
 }
+static void * kv_alloc(size_t nbytes) {
+    if (!g_host_kv) return dalloc_bytes(nbytes);
+    void * p = nullptr;
+    if (hipHostMalloc(&p, nbytes, hipHostMallocMapped) != hipSuccess || !p) {
+        fprintf(stderr, "hipHostMalloc(%zu B) for host KV failed (R154)\n", nbytes);
+        exit(3);
+    }
+    return p;
+}
+static int hot_cache_blocks(int cap) {
+    const int want = std::min(4096, std::max(64, cap / 4));
+    int nb = 1;
+    while (nb * 2 <= want) nb *= 2;
+    return nb;
+}
+static size_t hot_cache_bytes(int cap) {
+    const size_t nb = (size_t)hot_cache_blocks(cap);
+    const size_t per = (size_t)NKVH * 4 * (QNB * QK8_0 + QNB * sizeof(__half)) * 2;
+    return nb * (per + sizeof(int));
+}
+static size_t state_vram_bytes(const Block & b, int cap, bool allow_hot = true) {
+    if (b.attention && g_host_kv) {
+        const int ns = cap <= 64 ? 4 : 16;
+        const size_t nscr = (size_t)NQH * ns * (QD + 1) + (size_t)NQH * QD;
+        const size_t npool = (size_t)(cap / 4 + 1) * 128;
+        const size_t nmir = (size_t)std::min(cap, 2048);
+        const size_t mir = (allow_hot && cap > 2048)
+            ? 2 * ((size_t)NKVH * nmir * QNB * QK8_0 + (size_t)NKVH * nmir * QNB * sizeof(__half))
+            : 0;
+        return 3 * nscr * sizeof(float) + npool * sizeof(__half) + 4 * 128 * sizeof(float) +
+               (allow_hot ? hot_cache_bytes(cap) : 0) + mir;
+    }
+    return state_bytes(b, cap);
+}
 
-static void state_init(State & S, const Block & b, int cap, hipStream_t s) {
+static void state_init(State & S, const Block & b, int cap, hipStream_t s, bool allow_hot = true) {
     if (b.attention) {
         S.cap = cap;
+        S.hot_nb = 0;
+        if (g_host_kv && allow_hot) {
+            S.hot_nb = hot_cache_blocks(cap);
+            const size_t nb = (size_t)S.hot_nb;
+            const size_t kb = (size_t)NKVH * 4 * QNB * QK8_0;
+            const size_t db = (size_t)NKVH * 4 * QNB * sizeof(__half);
+            S.hot_tag = (int *)dalloc_bytes(nb * sizeof(int));
+            S.hot_kq = (int8_t *)dalloc_bytes(nb * kb);
+            S.hot_vq = (int8_t *)dalloc_bytes(nb * kb);
+            S.hot_kd = (__half *)dalloc_bytes(nb * db);
+            S.hot_vd = (__half *)dalloc_bytes(nb * db);
+            HIPCHK(hipMemset(S.hot_tag, 0xff, nb * sizeof(int)));
+            if (cap > 2048) {
+                S.mir_cap = 2048;
+                const size_t mn = (size_t)NKVH * (size_t)S.mir_cap * QNB;
+                S.mir_kq = (int8_t *)dalloc_bytes(mn * QK8_0);
+                S.mir_vq = (int8_t *)dalloc_bytes(mn * QK8_0);
+                S.mir_kd = (__half *)dalloc_bytes(mn * sizeof(__half));
+                S.mir_vd = (__half *)dalloc_bytes(mn * sizeof(__half));
+                HIPCHK(hipMemset(S.mir_kq, 0, mn * QK8_0));
+                HIPCHK(hipMemset(S.mir_vq, 0, mn * QK8_0));
+                HIPCHK(hipMemset(S.mir_kd, 0, mn * sizeof(__half)));
+                HIPCHK(hipMemset(S.mir_vd, 0, mn * sizeof(__half)));
+            }
+        }
         const size_t ncell = (size_t)NKVH * cap * QNB;             // Q8 blocks in the cache
-        S.kq = (int8_t *)dalloc_bytes(ncell * QK8_0);
-        S.vq = (int8_t *)dalloc_bytes(ncell * QK8_0);
-        S.kd = (__half *)dalloc_bytes(ncell * sizeof(__half));
-        S.vd = (__half *)dalloc_bytes(ncell * sizeof(__half));
+        S.kv_host = g_host_kv;
+        S.kq = (int8_t *)kv_alloc(ncell * QK8_0);
+        S.vq = (int8_t *)kv_alloc(ncell * QK8_0);
+        S.kd = (__half *)kv_alloc(ncell * sizeof(__half));
+        S.vd = (__half *)kv_alloc(ncell * sizeof(__half));
         // R115: the padded KV copies are gone -- the attention kernel reads the cache in place, so the
         // four `[kv][cell][block]` slabs it once duplicated are no longer allocated (that is 2 x ncell x
         // QK8_0 bytes of VRAM a sequence, which the second batch sequence used to need in full).
@@ -494,8 +570,13 @@ static void state_init(State & S, const Block & b, int cap, hipStream_t s) {
         const int ns = cap <= 64 ? 4 : 16;
         const size_t nscr = (size_t)NQH * ns * (QD + 1) + (size_t)NQH * QD;
         S.pm = dnew(nscr); S.ps = dnew(nscr); S.pacc = dnew(nscr);
-        HIPCHK(hipMemset(S.kq, 0, ncell * QK8_0));
-        HIPCHK(hipMemset(S.kd, 0, ncell * sizeof(__half)));
+        if (S.kv_host) {
+            memset(S.kq, 0, ncell * QK8_0); memset(S.vq, 0, ncell * QK8_0);
+            memset(S.kd, 0, ncell * sizeof(__half)); memset(S.vd, 0, ncell * sizeof(__half));
+        } else {
+            HIPCHK(hipMemset(S.kq, 0, ncell * QK8_0));
+            HIPCHK(hipMemset(S.kd, 0, ncell * sizeof(__half)));
+        }
         const size_t npool = (size_t)(cap / 4 + 1) * 128;
         S.ik_pool = (__half *)dalloc_bytes(npool * sizeof(__half));
         S.ik_ring = dnew(4 * 128);
@@ -513,14 +594,30 @@ static void state_init(State & S, const Block & b, int cap, hipStream_t s) {
 
 // Clear a State vector back to a fresh sequence (same zeros as state_init, no reallocation).
 static void state_zero_st(std::vector<State> & states, hipStream_t s) {
+    bool any_host = false;
+    for (const State & S : states) any_host |= S.kv_host;
+    if (any_host) HIPCHK(hipStreamSynchronize(s));
     for (int il = 0; il < NBLK; ++il) {
         State & S = states[(size_t)il];
         S.cur = 0;
         S.ring.clear();
         if (B[(size_t)il].attention) {
             const size_t ncell = (size_t)NKVH * (size_t)S.cap * QNB;
-            hipMemsetAsync(S.kq, 0, ncell * QK8_0, s);
-            hipMemsetAsync(S.kd, 0, ncell * sizeof(__half), s);
+            if (S.kv_host) {
+                memset(S.kq, 0, ncell * QK8_0); memset(S.vq, 0, ncell * QK8_0);
+                memset(S.kd, 0, ncell * sizeof(__half)); memset(S.vd, 0, ncell * sizeof(__half));
+            } else {
+                hipMemsetAsync(S.kq, 0, ncell * QK8_0, s);
+                hipMemsetAsync(S.kd, 0, ncell * sizeof(__half), s);
+            }
+            if (S.hot_nb) HIPCHK(hipMemset(S.hot_tag, 0xff, (size_t)S.hot_nb * sizeof(int)));
+            if (S.mir_cap) {
+                const size_t mn = (size_t)NKVH * (size_t)S.mir_cap * QNB;
+                hipMemsetAsync(S.mir_kq, 0, mn * QK8_0, s);
+                hipMemsetAsync(S.mir_vq, 0, mn * QK8_0, s);
+                hipMemsetAsync(S.mir_kd, 0, mn * sizeof(__half), s);
+                hipMemsetAsync(S.mir_vd, 0, mn * sizeof(__half), s);
+            }
             const size_t npool = (size_t)(S.cap / 4 + 1) * 128;
             hipMemsetAsync(S.ik_pool, 0, npool * sizeof(__half), s);
             hipMemsetAsync(S.ik_ring, 0, sizeof(float) * 4 * 128, s);
@@ -537,10 +634,16 @@ static void state_zero(hipStream_t s) { state_zero_st(st, s); }
 static void state_copy(State & d, const State & s, const Block & b, hipStream_t st) {
     if (b.attention) {
         const size_t ncell = (size_t)NKVH * (size_t)s.cap * QNB;
-        HIPCHK(hipMemcpyAsync(d.kq, s.kq, ncell * QK8_0, hipMemcpyDeviceToDevice, st));
-        HIPCHK(hipMemcpyAsync(d.vq, s.vq, ncell * QK8_0, hipMemcpyDeviceToDevice, st));
-        HIPCHK(hipMemcpyAsync(d.kd, s.kd, ncell * sizeof(__half), hipMemcpyDeviceToDevice, st));
-        HIPCHK(hipMemcpyAsync(d.vd, s.vd, ncell * sizeof(__half), hipMemcpyDeviceToDevice, st));
+        if (d.kv_host || s.kv_host) HIPCHK(hipStreamSynchronize(st));
+        auto cp = [&](void * dp, const void * sp, size_t n) {
+            if (d.kv_host && s.kv_host) memcpy(dp, sp, n);
+            else if (d.kv_host) HIPCHK(hipMemcpy(dp, sp, n, hipMemcpyDeviceToHost));
+            else if (s.kv_host) HIPCHK(hipMemcpy(dp, sp, n, hipMemcpyHostToDevice));
+            else HIPCHK(hipMemcpyAsync(dp, sp, n, hipMemcpyDeviceToDevice, st));
+        };
+        cp(d.kq, s.kq, ncell * QK8_0); cp(d.vq, s.vq, ncell * QK8_0);
+        cp(d.kd, s.kd, ncell * sizeof(__half)); cp(d.vd, s.vd, ncell * sizeof(__half));
+        d.kv_host = s.kv_host;
         const size_t npool = (size_t)(s.cap / 4 + 1) * 128;
         HIPCHK(hipMemcpyAsync(d.ik_pool, s.ik_pool, npool * sizeof(__half), hipMemcpyDeviceToDevice, st));
         HIPCHK(hipMemcpyAsync(d.ik_ring, s.ik_ring, (size_t)4 * 128 * sizeof(float), hipMemcpyDeviceToDevice, st));
@@ -548,6 +651,14 @@ static void state_copy(State & d, const State & s, const Block & b, hipStream_t 
         HIPCHK(hipMemcpyAsync(d.cst[0], s.cst[0], sizeof(float) * D.conv_state_floats(), hipMemcpyDeviceToDevice, st));
         HIPCHK(hipMemcpyAsync(d.cst[1], s.cst[1], sizeof(float) * D.conv_state_floats(), hipMemcpyDeviceToDevice, st));
         HIPCHK(hipMemcpyAsync(d.ssm, s.ssm, sizeof(float) * D.state_floats(), hipMemcpyDeviceToDevice, st));
+    }
+    if (d.hot_nb) HIPCHK(hipMemset(d.hot_tag, 0xff, (size_t)d.hot_nb * sizeof(int)));
+    if (d.mir_cap && s.mir_cap == d.mir_cap) {
+        const size_t mn = (size_t)NKVH * (size_t)d.mir_cap * QNB;
+        HIPCHK(hipMemcpyAsync(d.mir_kq, s.mir_kq, mn * QK8_0, hipMemcpyDeviceToDevice, st));
+        HIPCHK(hipMemcpyAsync(d.mir_vq, s.mir_vq, mn * QK8_0, hipMemcpyDeviceToDevice, st));
+        HIPCHK(hipMemcpyAsync(d.mir_kd, s.mir_kd, mn * sizeof(__half), hipMemcpyDeviceToDevice, st));
+        HIPCHK(hipMemcpyAsync(d.mir_vd, s.mir_vd, mn * sizeof(__half), hipMemcpyDeviceToDevice, st));
     }
     d.cur = s.cur;
     d.ring = s.ring;
@@ -567,10 +678,24 @@ static void state_copy_recurrent(std::vector<State> & d, const std::vector<State
 static void state_zero_one(State & S, const Block & b, hipStream_t s) {
     if (b.attention) {
         const size_t ncell = (size_t)NKVH * (size_t)S.cap * QNB;
-        hipMemsetAsync(S.kq, 0, ncell * QK8_0, s);
-        hipMemsetAsync(S.vq, 0, ncell * QK8_0, s);
-        hipMemsetAsync(S.kd, 0, ncell * sizeof(__half), s);
-        hipMemsetAsync(S.vd, 0, ncell * sizeof(__half), s);
+        if (S.kv_host) {
+            HIPCHK(hipStreamSynchronize(s));
+            memset(S.kq, 0, ncell * QK8_0); memset(S.vq, 0, ncell * QK8_0);
+            memset(S.kd, 0, ncell * sizeof(__half)); memset(S.vd, 0, ncell * sizeof(__half));
+        } else {
+            hipMemsetAsync(S.kq, 0, ncell * QK8_0, s);
+            hipMemsetAsync(S.vq, 0, ncell * QK8_0, s);
+            hipMemsetAsync(S.kd, 0, ncell * sizeof(__half), s);
+            hipMemsetAsync(S.vd, 0, ncell * sizeof(__half), s);
+        }
+        if (S.hot_nb) HIPCHK(hipMemset(S.hot_tag, 0xff, (size_t)S.hot_nb * sizeof(int)));
+        if (S.mir_cap) {
+            const size_t mn = (size_t)NKVH * (size_t)S.mir_cap * QNB;
+            hipMemsetAsync(S.mir_kq, 0, mn * QK8_0, s);
+            hipMemsetAsync(S.mir_vq, 0, mn * QK8_0, s);
+            hipMemsetAsync(S.mir_kd, 0, mn * sizeof(__half), s);
+            hipMemsetAsync(S.mir_vd, 0, mn * sizeof(__half), s);
+        }
         const size_t npool = (size_t)(S.cap / 4 + 1) * 128;
         hipMemsetAsync(S.ik_pool, 0, npool * sizeof(__half), s);
         hipMemsetAsync(S.ik_ring, 0, (size_t)4 * 128 * sizeof(float), s);
@@ -626,8 +751,9 @@ static void save_state_fp(FILE * f, int ctx, int pre_n_chunk,
     const size_t cbytes = (size_t)N * nblk * QK8_0;
     const size_t dbytes = (size_t)N * nblk * sizeof(__half);
     std::vector<uint8_t> buf;
-    auto put_dev = [&](const void * dp, size_t nbytes) {
+    auto put_dev = [&](const void * dp, size_t nbytes, bool host_src = false) {
         if (!nbytes) return;
+        if (host_src) { cache_wr(f, dp, nbytes); return; }
         buf.resize(nbytes);
         HIPCHK(hipMemcpy(buf.data(), dp, nbytes, hipMemcpyDeviceToHost));
         cache_wr(f, buf.data(), nbytes);
@@ -640,10 +766,10 @@ static void save_state_fp(FILE * f, int ctx, int pre_n_chunk,
         if (at) {
             const size_t cap = (size_t)S.cap;
             for (int kv = 0; kv < NKVH; ++kv) {
-                put_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes);
-                put_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes);
-                put_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes);
-                put_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes);
+                put_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host);
+                put_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host);
+                put_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host);
+                put_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host);
             }
             const size_t npool = (size_t)(N / 4) * 128;
             put_dev(S.ik_pool, npool * sizeof(__half));
@@ -701,11 +827,12 @@ static void serialize_state_st(int ctx, int pre_n_chunk, const std::vector<int32
     }
     out.clear();
     out.reserve(total);
-    auto put_dev = [&](const void * dp, size_t n) {
+    auto put_dev = [&](const void * dp, size_t n, bool host_src = false) {
         if (!n) return;
         size_t pos = out.size();
         out.resize(pos + n);
-        HIPCHK(hipMemcpyAsync(out.data() + pos, dp, n, hipMemcpyDeviceToHost, s));
+        if (host_src) memcpy(out.data() + pos, dp, n);
+        else HIPCHK(hipMemcpyAsync(out.data() + pos, dp, n, hipMemcpyDeviceToHost, s));
     };
     wr(STATE_MAGIC, 8);
     wu32(STATE_VERSION);
@@ -729,10 +856,10 @@ static void serialize_state_st(int ctx, int pre_n_chunk, const std::vector<int32
         if (at) {
             const size_t cap = (size_t)S.cap;
             for (int kv = 0; kv < NKVH; ++kv) {
-                put_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes);
-                put_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes);
-                put_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes);
-                put_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes);
+                put_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host);
+                put_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host);
+                put_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host);
+                put_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host);
             }
             const size_t npool = (size_t)(N / 4) * 128;
             put_dev(S.ik_pool, npool * sizeof(__half));
@@ -802,8 +929,12 @@ static bool load_state_fp(FILE * f, const char * path, int ctx, int pre_n_chunk,
     }
     HIPCHK(hipStreamSynchronize(s));
     std::vector<uint8_t> buf;
-    auto get_dev = [&](void * dp, size_t nbytes) -> bool {
+    auto get_dev = [&](void * dp, size_t nbytes, bool host_dst = false) -> bool {
         if (!nbytes) return true;
+        if (host_dst) {
+            if (!cache_rr(f, dp, nbytes)) return false;
+            return true;
+        }
         buf.resize(nbytes);
         if (!cache_rr(f, buf.data(), nbytes)) return false;
         HIPCHK(hipMemcpy(dp, buf.data(), nbytes, hipMemcpyHostToDevice));
@@ -824,14 +955,34 @@ static bool load_state_fp(FILE * f, const char * path, int ctx, int pre_n_chunk,
         if (kind) {
             const size_t cap = (size_t)S.cap;
             for (int kv = 0; kv < NKVH && ok; ++kv) {
-                ok = get_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes) &&
-                     get_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes) &&
-                     get_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes) &&
-                     get_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes);
+                ok = get_dev(S.kq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host) &&
+                     get_dev(S.vq + ((size_t)kv * cap) * nblk * QK8_0, cbytes, S.kv_host) &&
+                     get_dev(S.kd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host) &&
+                     get_dev(S.vd + ((size_t)kv * cap) * nblk, dbytes, S.kv_host);
             }
             const size_t npool = (size_t)(N / 4) * 128;
             ok = ok && get_dev(S.ik_pool, npool * sizeof(__half)) &&
                  get_dev(S.ik_ring, (size_t)4 * 128 * sizeof(float));
+            if (ok && S.hot_nb) HIPCHK(hipMemset(S.hot_tag, 0xff, (size_t)S.hot_nb * sizeof(int)));
+            if (ok && S.mir_cap) {
+                const int nm = std::min(N, S.mir_cap);
+                if (nm > 0) {
+                    for (int kv = 0; kv < NKVH; ++kv) {
+                        HIPCHK(hipMemcpy(S.mir_kq + ((size_t)kv * S.mir_cap) * nblk * QK8_0,
+                                         S.kq + ((size_t)kv * (size_t)S.cap) * nblk * QK8_0,
+                                         (size_t)nm * nblk * QK8_0, hipMemcpyHostToDevice));
+                        HIPCHK(hipMemcpy(S.mir_vq + ((size_t)kv * S.mir_cap) * nblk * QK8_0,
+                                         S.vq + ((size_t)kv * (size_t)S.cap) * nblk * QK8_0,
+                                         (size_t)nm * nblk * QK8_0, hipMemcpyHostToDevice));
+                        HIPCHK(hipMemcpy(S.mir_kd + ((size_t)kv * S.mir_cap) * nblk,
+                                         S.kd + ((size_t)kv * (size_t)S.cap) * nblk,
+                                         (size_t)nm * nblk * sizeof(__half), hipMemcpyHostToDevice));
+                        HIPCHK(hipMemcpy(S.mir_vd + ((size_t)kv * S.mir_cap) * nblk,
+                                         S.vd + ((size_t)kv * (size_t)S.cap) * nblk,
+                                         (size_t)nm * nblk * sizeof(__half), hipMemcpyHostToDevice));
+                    }
+                }
+            }
         } else {
             ok = get_dev(S.cst[0], (size_t)D.conv_state_floats() * sizeof(float)) &&
                  get_dev(S.cst[1], (size_t)D.conv_state_floats() * sizeof(float)) &&
@@ -897,12 +1048,17 @@ static bool deserialize_state_st(const std::vector<uint8_t> & bytes, int ctx, in
 // 256 tokens of selection lists or one pool block of 128 floats.
 static float * g_iq = nullptr, * g_iqn = nullptr, * g_ik = nullptr;
 static int * g_itop = nullptr, * g_isel = nullptr;
+// R154: compact VRAM selection buffers and identity list for the host-KV hot cache path.
+static int * g_hot_ident = nullptr;
+static int8_t * g_hot_kq = nullptr, * g_hot_vq = nullptr;
+static __half * g_hot_kd = nullptr, * g_hot_vd = nullptr;
 static float * g_idx_ptmp = nullptr, * g_idx_ptmp2 = nullptr, * g_idx_score = nullptr;
 static int g_idx_max_pool = 0;
 
 static float * g_x, * g_cur, * g_xn, * g_gate, * g_mixed, * g_qkvz, * g_ba, * g_gs, * g_bs, * g_qkv;
 static float * g_o, * g_fin, * g_attn, * g_qg, * g_qr, * g_qnr, * g_kf, * g_knr, * g_vf, * g_pre;
 static kv_job * g_kvjobs = nullptr;                 // R118: a chunk's cell writes, one job a token
+static kv_job * g_kvjobs_m = nullptr;               // R154: mirror copies of the sub-2048 prefix cells
 static float * g_raw, * g_logits, * g_egate, * g_eup, * g_edown, * g_moe, * g_she, * g_ffn, * g_xout;
 static float * g_attn_gate;                      // R104: the q GEMV's gate half, de-interleaved on the device
 static float * g_gated, * g_loh, * g_inj, * g_sw;
@@ -1007,6 +1163,19 @@ static void workspace_init() {
     g_iq = F(512); g_iqn = F(512); g_ik = F(128);
     g_itop = (int *)dalloc_bytes(sizeof(int) * 512);
     g_isel = (int *)dalloc_bytes(sizeof(int) * 2051);
+    if (g_host_kv) {
+        const int nsel = 2051;
+        g_hot_ident = (int *)dalloc_bytes(sizeof(int) * (size_t)nsel);
+        std::vector<int> hident((size_t)nsel);
+        for (int i = 0; i < nsel; ++i) hident[(size_t)i] = i;
+        upv(hident.data(), g_hot_ident, sizeof(int) * (size_t)nsel);
+        const size_t kvc = (size_t)NKVH * (size_t)nsel * QNB * QK8_0;
+        const size_t kdc = (size_t)NKVH * (size_t)nsel * QNB * sizeof(__half);
+        g_hot_kq = (int8_t *)dalloc_bytes(kvc);
+        g_hot_vq = (int8_t *)dalloc_bytes(kvc);
+        g_hot_kd = (__half *)dalloc_bytes(kdc);
+        g_hot_vd = (__half *)dalloc_bytes(kdc);
+    }
     g_idx_ptmp = F(64 * 128); g_idx_ptmp2 = F(64 * 128);
 }
 
@@ -1115,6 +1284,7 @@ static void slices_init() {
     SI(aq, DIM); SI(aq2, DIM); SI(daq, (size_t)KTOP * FF);
     SH(ad, DIM / QK8_0); SH(ad2, DIM / QK8_0); SH(dad, (size_t)KTOP * FF / QK8_0);
     g_kvjobs = (kv_job *)dalloc_bytes(sizeof(kv_job) * (size_t)g_nb);
+    g_kvjobs_m = (kv_job *)dalloc_bytes(sizeof(kv_job) * (size_t)g_nb);
     SI(shq, FF); SH(shd, FF / QK8_0);      // R111: the shared expert's own pack target, so that packing
                                            // it cannot clobber the `mixed` the router and unions read
     // R117: the attention output's pack target, one slot a token.  `wo` takes G4 = 4096 values a token, the
@@ -2917,6 +3087,154 @@ __global__ void k_f32_to_half_cvt(const float * __restrict__ src, __half * __res
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+// R154 debug: measure how much the QSA top-512 block set repeats between steps (for a hot-KV cache).
+static bool g_qsa_stats = getenv("GFX906_QWEN4_QSA_STATS") != nullptr;
+static std::vector<std::vector<int>> g_qsa_prev;
+static uint64_t g_qsa_hit = 0, g_qsa_tot = 0, g_qsa_calls = 0;
+static void qsa_stats_record(int key, const int * top_dev, hipStream_t s) {
+    if (!g_qsa_stats) return;
+    if ((int)g_qsa_prev.size() <= key) g_qsa_prev.resize((size_t)key + 1);
+    std::vector<int> cur(512);
+    HIPCHK(hipMemcpy(cur.data(), top_dev, sizeof(int) * 512, hipMemcpyDeviceToHost));
+    auto & prev = g_qsa_prev[(size_t)key];
+    if (prev.size() == 512) {
+        std::vector<int> a = prev, b = cur;
+        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+        int h = 0;
+        for (int i = 0, j = 0; i < 512 && j < 512;) {
+            if (a[i] == b[j]) { ++h; ++i; ++j; } else if (a[i] < b[j]) ++i; else ++j;
+        }
+        g_qsa_hit += (uint64_t)h; g_qsa_tot += 512; ++g_qsa_calls;
+    }
+    prev = std::move(cur);
+}
+struct QsaStatsPrinter { ~QsaStatsPrinter() {
+    if (g_qsa_stats && g_qsa_tot)
+        fprintf(stderr, "qsa stats: %llu/%llu blocks repeat vs previous step (%.1f%%, %llu calls)\n",
+                (unsigned long long)g_qsa_hit, (unsigned long long)g_qsa_tot,
+                100.0 * (double)g_qsa_hit / (double)g_qsa_tot, (unsigned long long)g_qsa_calls);
+} };
+static QsaStatsPrinter g_qsa_stats_printer;
+
+// R154: hot-block cache gather for host KV.  The 4-cell blocks selected by the indexer are copied into
+// a compact VRAM selection buffer; repeated blocks are served from a per-State direct-mapped VRAM cache
+// (a block is tagged, and a per-slot atomic exchange serialises colliding selected blocks).  The
+// compact path serves single-token decode and QSA prefill chunks (the chunk loops per token over its
+// gathered top-k); non-QSA dense attention reads the VRAM mirror of cells < 2048.
+// One 64-thread block per selected 4-cell block; blocks 512..514 handle the unpooled tail cells.
+__global__ void k_kv_hot_gather(const int * __restrict__ top, int pos,
+                                const int8_t * __restrict__ skq, const __half * __restrict__ skd,
+                                const int8_t * __restrict__ svq, const __half * __restrict__ svd,
+                                int src_stride,
+                                int * __restrict__ tag,
+                                int8_t * __restrict__ ckq, __half * __restrict__ ckd,
+                                int8_t * __restrict__ cvq, __half * __restrict__ cvd,
+                                int nb,
+                                int8_t * __restrict__ dkq, __half * __restrict__ dkd,
+                                int8_t * __restrict__ dvq, __half * __restrict__ dvd,
+                                int nblk, int nsel_stride) {
+    const int kqb = nblk * QK8_0;
+    const int kdb = nblk * (int)sizeof(__half);
+    const int bi = (int)blockIdx.x;
+    const int t = (int)threadIdx.x;
+    const int n_tail = (pos + 1) & 3;
+    if (bi < 512) {
+        const int b = top[bi];
+        __shared__ int sh_old, sh_slot;
+        if (t == 0) {
+            const int slot = b & (nb - 1);
+            int old;
+            while (true) {
+                old = atomicExch(&tag[slot], -2);
+                if (old != -2) break;
+            }
+            sh_old = old; sh_slot = slot;
+        }
+        __syncthreads();
+        const int slot = sh_slot;
+        const bool hit = (sh_old == b);
+        const int ci0 = bi * 4;
+        for (int idx = t; idx < 128; idx += 64) {
+            const int cellIdx = idx >> 4;
+            const int w = idx & 15;
+            const int kv = cellIdx >> 2, m = cellIdx & 3;
+            const int cell = b * 4 + m;
+            const size_t hbytes = ((size_t)kv * src_stride + cell) * kqb + (size_t)w * 16;
+            const size_t cbytes = (((size_t)slot * NKVH + kv) * 4 + m) * kqb + (size_t)w * 16;
+            const size_t dbytes = ((size_t)kv * nsel_stride + ci0 + m) * kqb + (size_t)w * 16;
+            if (hit) {
+                const int4 x = *reinterpret_cast<const int4 *>((const uint8_t *)ckq + cbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dkq + dbytes) = x;
+                const int4 y = *reinterpret_cast<const int4 *>((const uint8_t *)cvq + cbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dvq + dbytes) = y;
+            } else {
+                const int4 x = *reinterpret_cast<const int4 *>((const uint8_t *)skq + hbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dkq + dbytes) = x;
+                *reinterpret_cast<int4 *>((uint8_t *)ckq + cbytes) = x;
+                const int4 y = *reinterpret_cast<const int4 *>((const uint8_t *)svq + hbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dvq + dbytes) = y;
+                *reinterpret_cast<int4 *>((uint8_t *)cvq + cbytes) = y;
+            }
+        }
+        if (t < 8) {
+            const int cellIdx = t;
+            const int kv = cellIdx >> 2, m = cellIdx & 3;
+            const int cell = b * 4 + m;
+            const size_t hbytes = ((size_t)kv * src_stride + cell) * kdb;
+            const size_t cbytes = (((size_t)slot * NKVH + kv) * 4 + m) * kdb;
+            const size_t dbytes = ((size_t)kv * nsel_stride + ci0 + m) * kdb;
+            if (hit) {
+                const int4 x = *reinterpret_cast<const int4 *>((const uint8_t *)ckd + cbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dkd + dbytes) = x;
+                const int4 y = *reinterpret_cast<const int4 *>((const uint8_t *)cvd + cbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dvd + dbytes) = y;
+            } else {
+                const int4 x = *reinterpret_cast<const int4 *>((const uint8_t *)skd + hbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dkd + dbytes) = x;
+                *reinterpret_cast<int4 *>((uint8_t *)ckd + cbytes) = x;
+                const int4 y = *reinterpret_cast<const int4 *>((const uint8_t *)svd + hbytes);
+                *reinterpret_cast<int4 *>((uint8_t *)dvd + dbytes) = y;
+                *reinterpret_cast<int4 *>((uint8_t *)cvd + cbytes) = y;
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            __threadfence();
+            tag[slot] = hit ? sh_old : b;
+        }
+    } else if (bi < 512 + n_tail) {
+        const int ti = bi - 512;
+        const int cell = pos - n_tail + 1 + ti;
+        const int ci = 2048 + ti;
+        // tail kq/vq: 2 kv x 16 int4 = 32 each
+        if (t < 32) {
+            const int kv = t >> 4, w = t & 15;
+            const size_t hbytes = ((size_t)kv * src_stride + cell) * kqb + (size_t)w * 16;
+            const size_t dbytes = ((size_t)kv * nsel_stride + ci) * kqb + (size_t)w * 16;
+            *reinterpret_cast<int4 *>((uint8_t *)dkq + dbytes) =
+                *reinterpret_cast<const int4 *>((const uint8_t *)skq + hbytes);
+            *reinterpret_cast<int4 *>((uint8_t *)dvq + dbytes) =
+                *reinterpret_cast<const int4 *>((const uint8_t *)svq + hbytes);
+        }
+        if (t < 4) {
+            const int kv = t >> 1;
+            const int is_v = t & 1;
+            const size_t hbytes = ((size_t)kv * src_stride + cell) * kdb;
+            const size_t dbytes = ((size_t)kv * nsel_stride + ci) * kdb;
+            const int4 x = *reinterpret_cast<const int4 *>(
+                (const uint8_t *)(is_v ? svd : skd) + hbytes);
+            *reinterpret_cast<int4 *>((uint8_t *)(is_v ? dvd : dkd) + dbytes) = x;
+        }
+    }
+}
+
+static void hot_gather(State & S, const int * top_dev, int pos, hipStream_t s) {
+    if (!S.hot_nb) return;
+    k_kv_hot_gather<<<515, 64, 0, s>>>(top_dev, pos, S.kq, S.kd, S.vq, S.vd, S.cap,
+                                       S.hot_tag, S.hot_kq, S.hot_kd, S.hot_vq, S.hot_vd,
+                                       S.hot_nb, g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd, QNB, 2051);
+}
+
 static void idx_update_prefill(Block & b, State & S, const float * raw, int n, int tpos,
                                hipStream_t s) {
     k_idx_ring_put<<<1, 128, 0, s>>>(S.ik_ring, raw, n, tpos);
@@ -2984,6 +3302,10 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
     {   // the cell -- R104: one job by value, so no allocation, no upload and no sync around it
         kv_job job{g_knr, g_vf, S.kq, S.kd, S.vq, S.vd, t};
         launch_kv_write_job1(job, NKVH, QD, S.cap, s, 128);
+        if (S.mir_cap && t < S.mir_cap) {
+            kv_job mjob{g_knr, g_vf, S.mir_kq, S.mir_kd, S.mir_vq, S.mir_vd, t};
+            launch_kv_write_job1(mjob, NKVH, QD, S.mir_cap, s, 128);
+        }
     }
     {   // the query over the cells written so far.  R115: the kernel reads the cache with its own cell
         // stride (`S.cap`) instead of a compacted copy, so the four `hipMemcpy2DAsync` of the whole prefix
@@ -3002,13 +3324,26 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         if (g_idx_on && t >= 2048) {
             launch_qsa_score_nt(S.ik_pool, g_iqn, g_idx_score, t, g_idx_max_pool, 1, s);
             launch_qsa_topk_fused(g_idx_score, g_itop, t, g_idx_max_pool, 1, s, g_idx_max_pool);
-            launch_qsa_expand_pos(g_itop, g_isel, t, 2051, 1, 2051, s);
-            launch_attn_split4g_q8_nt_sel(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps,
-                                          S.pacc, g_isel, 2051, NQH, NKVH, t, 1, QNB, s, S.cap);
+            qsa_stats_record(4 * NBLK + (int)(&b - B.data()), g_itop, s);
+            if (S.kv_host && S.hot_nb) {
+                hot_gather(S, g_itop, t, s);
+                launch_attn_split4g_q8_nt_sel(g_aq2, g_ad2, g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
+                                              g_pre, S.pm, S.ps, S.pacc, g_hot_ident, 2051, NQH,
+                                              NKVH, t, 1, QNB, s, 2051);
+            } else {
+                launch_qsa_expand_pos(g_itop, g_isel, t, 2051, 1, 2051, s);
+                launch_attn_split4g_q8_nt_sel(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps,
+                                              S.pacc, g_isel, 2051, NQH, NKVH, t, 1, QNB, s, S.cap);
+            }
         } else {
             const int nsplit = (t + 1) <= 64 ? 4 : 16;
-            launch_attn_split4g_q8(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps, S.pacc,
-                                   NQH, NKVH, t + 1, QNB, nsplit, s, S.cap);
+            if (S.mir_cap && t < S.mir_cap)
+                launch_attn_split4g_q8(g_aq2, g_ad2, S.mir_kq, S.mir_kd, S.mir_vq, S.mir_vd,
+                                       g_pre, S.pm, S.ps, S.pacc, NQH, NKVH, t + 1, QNB, nsplit,
+                                       s, S.mir_cap);
+            else
+                launch_attn_split4g_q8(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps,
+                                       S.pacc, NQH, NKVH, t + 1, QNB, nsplit, s, S.cap);
         }
         launch_hadamard64(g_pre, G4, s);             // back out of the rotated basis
     }
@@ -3246,18 +3581,32 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
         if (g_nb == 1) {
             // one token: no job array to upload (an H2D copy a token a layer is what R116 removed)
             State & St = slot_state(il, 0);
-            kv_job job{bs[0].knr, bs[0].vf, St.kq, St.kd, St.vq, St.vd,
-                       g_mchunk ? g_slot_pos[0] : tpos};
+            const int pos1 = g_mchunk ? g_slot_pos[0] : tpos;
+            kv_job job{bs[0].knr, bs[0].vf, St.kq, St.kd, St.vq, St.vd, pos1};
             launch_kv_write_job1(job, NKVH, QD, St.cap, s, 128);
+            if (St.mir_cap && pos1 < St.mir_cap) {
+                kv_job mjob{bs[0].knr, bs[0].vf, St.mir_kq, St.mir_kd, St.mir_vq, St.mir_vd, pos1};
+                launch_kv_write_job1(mjob, NKVH, QD, St.mir_cap, s, 128);
+            }
         } else {
             std::vector<kv_job> jobs((size_t)g_nb);
+            std::vector<kv_job> mjobs;
+            const int mcap0 = slot_state(il, 0).mir_cap;
             for (int t = 0; t < g_nb; ++t) {
                 State & St = slot_state(il, t);
+                const int p = g_mchunk ? g_slot_pos[t] : (g_prefill ? tpos + t : tpos);
                 jobs[(size_t)t] = kv_job{bs[(size_t)t].knr, bs[(size_t)t].vf, St.kq, St.kd, St.vq,
-                                         St.vd, g_mchunk ? g_slot_pos[t] : (g_prefill ? tpos + t : tpos)};
+                                         St.vd, p};
+                if (St.mir_cap && p >= 0 && p < St.mir_cap)
+                    mjobs.push_back(kv_job{bs[(size_t)t].knr, bs[(size_t)t].vf, St.mir_kq,
+                                           St.mir_kd, St.mir_vq, St.mir_vd, p});
             }
             upv(jobs.data(), g_kvjobs, sizeof(kv_job) * (size_t)g_nb);
             launch_kv_write_jobs_vec(g_kvjobs, g_nb, NKVH, QD, slot_state(il, 0).cap, s, 128);
+            if (!mjobs.empty()) {
+                upv(mjobs.data(), g_kvjobs_m, sizeof(kv_job) * mjobs.size());
+                launch_kv_write_jobs_vec(g_kvjobs_m, (int)mjobs.size(), NKVH, QD, mcap0, s, 128);
+            }
         }
     }
     // R120: the chunk's attention is one launch (`blockIdx.z` = the token) and the three elementwise steps
@@ -3279,19 +3628,39 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
                                         g_idx_max_pool, k, s);
                     launch_qsa_topk_fused(g_idx_score, bs[(size_t)off].itop, pos0, g_idx_max_pool, k, s,
                                           g_idx_max_pool);
-                    launch_qsa_expand_pos(bs[(size_t)off].itop, bs[(size_t)off].isel, pos0, 2051, k,
-                                          2051, s);
-                    launch_attn_split4g_q8_nt_sel(bs[(size_t)off].woq, bs[(size_t)off].wod,
-                                                  S.kq, S.kd, S.vq, S.vd, bs[(size_t)off].pre,
-                                                  bs[(size_t)off].att_pm, bs[(size_t)off].att_ps,
-                                                  bs[(size_t)off].att_pacc, bs[(size_t)off].isel, 2051,
-                                                  NQH, NKVH, pos0, k, QNB, s, S.cap);
+                    if (S.kv_host && S.hot_nb) {
+                        for (int i = 0; i < k; ++i) {
+                            const int tz = pos0 + i;
+                            hot_gather(S, bs[(size_t)off].itop + (size_t)i * 512, tz, s);
+                            launch_attn_split4g_q8_nt_sel(bs[(size_t)(off + i)].woq,
+                                                          bs[(size_t)(off + i)].wod,
+                                                          g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
+                                                          bs[(size_t)(off + i)].pre, S.pm, S.ps,
+                                                          S.pacc, g_hot_ident, 2051, NQH, NKVH, tz,
+                                                          1, QNB, s, 2051);
+                        }
+                    } else {
+                        launch_qsa_expand_pos(bs[(size_t)off].itop, bs[(size_t)off].isel, pos0, 2051, k,
+                                              2051, s);
+                        launch_attn_split4g_q8_nt_sel(bs[(size_t)off].woq, bs[(size_t)off].wod,
+                                                      S.kq, S.kd, S.vq, S.vd, bs[(size_t)off].pre,
+                                                      bs[(size_t)off].att_pm, bs[(size_t)off].att_ps,
+                                                      bs[(size_t)off].att_pacc, bs[(size_t)off].isel,
+                                                      2051, NQH, NKVH, pos0, k, QNB, s, S.cap);
+                    }
                 } else {
-                    launch_attn_split4g_q8_nt(bs[(size_t)off].woq, bs[(size_t)off].wod, S.kq, S.kd,
-                                              S.vq, S.vd, bs[(size_t)off].pre,
-                                              bs[(size_t)off].att_pm, bs[(size_t)off].att_ps,
-                                              bs[(size_t)off].att_pacc, NQH, NKVH, pos0 + 1, k,
-                                              QNB, s, S.cap);
+                    if (S.mir_cap && pos0 + k <= S.mir_cap)
+                        launch_attn_split4g_q8_nt(bs[(size_t)off].woq, bs[(size_t)off].wod,
+                                                  S.mir_kq, S.mir_kd, S.mir_vq, S.mir_vd,
+                                                  bs[(size_t)off].pre, bs[(size_t)off].att_pm,
+                                                  bs[(size_t)off].att_ps, bs[(size_t)off].att_pacc,
+                                                  NQH, NKVH, pos0 + 1, k, QNB, s, S.mir_cap);
+                    else
+                        launch_attn_split4g_q8_nt(bs[(size_t)off].woq, bs[(size_t)off].wod, S.kq, S.kd,
+                                                  S.vq, S.vd, bs[(size_t)off].pre,
+                                                  bs[(size_t)off].att_pm, bs[(size_t)off].att_ps,
+                                                  bs[(size_t)off].att_pacc, NQH, NKVH, pos0 + 1, k,
+                                                  QNB, s, S.cap);
                 }
             } else {
                 for (int i = 0; i < k; ++i) {
@@ -3302,17 +3671,34 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
                                             g_idx_max_pool, 1, s);
                         launch_qsa_topk_fused(g_idx_score, bs[(size_t)t].itop, pos, g_idx_max_pool, 1,
                                               s, g_idx_max_pool);
-                        launch_qsa_expand_pos(bs[(size_t)t].itop, bs[(size_t)t].isel, pos, 2051, 1,
-                                              2051, s);
-                        launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq,
-                                                      S.kd, S.vq, S.vd, bs[(size_t)t].pre, S.pm,
-                                                      S.ps, S.pacc, bs[(size_t)t].isel, 2051, NQH,
-                                                      NKVH, pos, 1, QNB, s, S.cap);
+                        qsa_stats_record((g_mchunk ? g_slot_seq[t] : 0) * NBLK + il,
+                                         bs[(size_t)t].itop, s);
+                        if (S.kv_host && S.hot_nb) {
+                            hot_gather(S, bs[(size_t)t].itop, pos, s);
+                            launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod,
+                                                          g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
+                                                          bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
+                                                          g_hot_ident, 2051, NQH, NKVH, pos, 1, QNB,
+                                                          s, 2051);
+                        } else {
+                            launch_qsa_expand_pos(bs[(size_t)t].itop, bs[(size_t)t].isel, pos, 2051, 1,
+                                                  2051, s);
+                            launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq,
+                                                          S.kd, S.vq, S.vd, bs[(size_t)t].pre, S.pm,
+                                                          S.ps, S.pacc, bs[(size_t)t].isel, 2051, NQH,
+                                                          NKVH, pos, 1, QNB, s, S.cap);
+                        }
                     } else {
                         const int nsplit = (pos + 1) <= 64 ? 4 : 16;
-                        launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd,
-                                               S.vq, S.vd, bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
-                                               NQH, NKVH, pos + 1, QNB, nsplit, s, S.cap);
+                        if (S.mir_cap && pos < S.mir_cap)
+                            launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.mir_kq,
+                                                   S.mir_kd, S.mir_vq, S.mir_vd, bs[(size_t)t].pre,
+                                                   S.pm, S.ps, S.pacc, NQH, NKVH, pos + 1, QNB, nsplit,
+                                                   s, S.mir_cap);
+                        else
+                            launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd,
+                                                   S.vq, S.vd, bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
+                                                   NQH, NKVH, pos + 1, QNB, nsplit, s, S.cap);
                     }
                 }
             }
@@ -3322,14 +3708,31 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
         if (g_idx_on && tpos >= 2048) {
             launch_qsa_score_nt(S0.ik_pool, bs[0].iqn, g_idx_score, tpos, g_idx_max_pool, g_nb, s);
             launch_qsa_topk_fused(g_idx_score, bs[0].itop, tpos, g_idx_max_pool, g_nb, s, g_idx_max_pool);
-            launch_qsa_expand_pos(bs[0].itop, bs[0].isel, tpos, 2051, g_nb, 2051, s);
-            launch_attn_split4g_q8_nt_sel(bs[0].woq, bs[0].wod, S0.kq, S0.kd, S0.vq, S0.vd,
-                                          bs[0].pre, bs[0].att_pm, bs[0].att_ps, bs[0].att_pacc,
-                                          bs[0].isel, 2051, NQH, NKVH, tpos, g_nb, QNB, s, S0.cap);
+            if (S0.kv_host && S0.hot_nb) {
+                for (int z = 0; z < g_nb; ++z) {
+                    const int tz = tpos + z;
+                    hot_gather(S0, bs[0].itop + (size_t)z * 512, tz, s);
+                    launch_attn_split4g_q8_nt_sel(bs[(size_t)z].woq, bs[(size_t)z].wod,
+                                                  g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
+                                                  bs[(size_t)z].pre, S0.pm, S0.ps, S0.pacc,
+                                                  g_hot_ident, 2051, NQH, NKVH, tz, 1, QNB, s, 2051);
+                }
+            } else {
+                launch_qsa_expand_pos(bs[0].itop, bs[0].isel, tpos, 2051, g_nb, 2051, s);
+                launch_attn_split4g_q8_nt_sel(bs[0].woq, bs[0].wod, S0.kq, S0.kd, S0.vq, S0.vd,
+                                              bs[0].pre, bs[0].att_pm, bs[0].att_ps, bs[0].att_pacc,
+                                              bs[0].isel, 2051, NQH, NKVH, tpos, g_nb, QNB, s, S0.cap);
+            }
         } else {
-            launch_attn_split4g_q8_nt(bs[0].woq, bs[0].wod, S0.kq, S0.kd, S0.vq, S0.vd, bs[0].pre,
-                                      bs[0].att_pm, bs[0].att_ps, bs[0].att_pacc, NQH, NKVH, tpos + 1,
-                                      g_nb, QNB, s, S0.cap);
+            if (S0.mir_cap && tpos + g_nb <= S0.mir_cap)
+                launch_attn_split4g_q8_nt(bs[0].woq, bs[0].wod, S0.mir_kq, S0.mir_kd, S0.mir_vq,
+                                          S0.mir_vd, bs[0].pre, bs[0].att_pm, bs[0].att_ps,
+                                          bs[0].att_pacc, NQH, NKVH, tpos + 1, g_nb, QNB, s,
+                                          S0.mir_cap);
+            else
+                launch_attn_split4g_q8_nt(bs[0].woq, bs[0].wod, S0.kq, S0.kd, S0.vq, S0.vd, bs[0].pre,
+                                          bs[0].att_pm, bs[0].att_ps, bs[0].att_pacc, NQH, NKVH,
+                                          tpos + 1, g_nb, QNB, s, S0.cap);
         }
     } else {
         for (int t = 0; t < g_nb; ++t) {
@@ -3340,15 +3743,29 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
                 launch_qsa_score_nt(S.ik_pool, bs[(size_t)t].iqn, g_idx_score, pos, g_idx_max_pool, 1, s);
                 launch_qsa_topk_fused(g_idx_score, bs[(size_t)t].itop, pos, g_idx_max_pool, 1, s,
                                       g_idx_max_pool);
-                launch_qsa_expand_pos(bs[(size_t)t].itop, bs[(size_t)t].isel, pos, 2051, 1, 2051, s);
-                launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd, S.vq,
-                                              S.vd, bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
-                                              bs[(size_t)t].isel, 2051, NQH, NKVH, pos, 1, QNB, s,
-                                              S.cap);
+                if (S.kv_host && S.hot_nb) {
+                    hot_gather(S, bs[(size_t)t].itop, pos, s);
+                    launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod,
+                                                  g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
+                                                  bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
+                                                  g_hot_ident, 2051, NQH, NKVH, pos, 1, QNB, s, 2051);
+                } else {
+                    launch_qsa_expand_pos(bs[(size_t)t].itop, bs[(size_t)t].isel, pos, 2051, 1, 2051, s);
+                    launch_attn_split4g_q8_nt_sel(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd, S.vq,
+                                                  S.vd, bs[(size_t)t].pre, S.pm, S.ps, S.pacc,
+                                                  bs[(size_t)t].isel, 2051, NQH, NKVH, pos, 1, QNB, s,
+                                                  S.cap);
+                }
             } else {
                 const int nsplit = (pos + 1) <= 64 ? 4 : 16;
-                launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd, S.vq, S.vd, g_pre,
-                                       S.pm, S.ps, S.pacc, NQH, NKVH, pos + 1, QNB, nsplit, s, S.cap);
+                if (S.mir_cap && pos < S.mir_cap)
+                    launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.mir_kq, S.mir_kd,
+                                           S.mir_vq, S.mir_vd, g_pre, S.pm, S.ps, S.pacc, NQH, NKVH,
+                                           pos + 1, QNB, nsplit, s, S.mir_cap);
+                else
+                    launch_attn_split4g_q8(bs[(size_t)t].woq, bs[(size_t)t].wod, S.kq, S.kd, S.vq,
+                                           S.vd, g_pre, S.pm, S.ps, S.pacc, NQH, NKVH, pos + 1, QNB,
+                                           nsplit, s, S.cap);
             }
         }
     }
@@ -4535,6 +4952,8 @@ struct BJob {
     bool use_mtp = false;
     std::vector<float> mtp_res;       // flat prompt residuals (token rows) for MTP prompt init
     long mtp_rounds = 0, mtp_kept = 0;
+    int mtp_bad = 0;                   // R154: consecutive low-acceptance rounds
+    int mtp_d = 0;                     // R154: current draft depth (mtp_k until a low-acceptance round)
 
     int status = 200;
     std::string resp;
@@ -4909,7 +5328,7 @@ static void serve_http_cont(int port, Tokenizer & tok, float def_temp, float def
     if (mtp_k > 0) {
         for (int p = 0; p < max_batch; ++p) {
             mtp_pool[(size_t)p].resize(NBLK + 1);
-            state_init(mtp_pool[(size_t)p][(size_t)NBLK], Bmtp, ctx, s);
+            state_init(mtp_pool[(size_t)p][(size_t)NBLK], Bmtp, ctx, s, false);
         }
     }
     HIPCHK(hipStreamSynchronize(s));
@@ -5524,7 +5943,8 @@ static void serve_http_cont(int port, Tokenizer & tok, float def_temp, float def
             const auto td = now_s();
             const int remaining = job->n_predict - (int)job->out.size();
             if (remaining <= 0) { complete_job(job, 200); return; }
-            int D = std::min(mtp_k, remaining);
+            if (!job->mtp_d) job->mtp_d = mtp_k;
+            int D = std::min(job->mtp_d, remaining);
             if (D == 3) D = 2;
             const int base_pos = (int)job->processed.size();
             const int32_t pending = job->out.back();
@@ -5568,6 +5988,10 @@ static void serve_http_cont(int port, Tokenizer & tok, float def_temp, float def
             job->last_x = new_last_x;
             ++job->mtp_rounds;
             job->mtp_kept += kept;
+            if (kept <= 1) {
+                if (++job->mtp_bad >= 2) job->use_mtp = false;   // R154: resume batched decode path
+                else job->mtp_d = 2;
+            } else job->mtp_bad = 0;
             job->t_dec += std::chrono::duration<double>(now_s() - td).count();
             if ((int)job->out.size() >= job->n_predict) complete_job(job, 200);
         };
@@ -5824,6 +6248,12 @@ int main(int argc, char ** argv) {
     g_idx_on = ctx > 2048 &&
                (serve_port > 0 || (long long)ids.size() + (long long)ntokens > 2048 ||
                 !state_load.empty() || !state_save.empty() || !state_save_prompt.empty());
+    {
+        const char * hk = getenv("GFX906_QWEN4_HOST_KV");
+        g_host_kv = hk ? atoi(hk) != 0 : ctx >= 131072;
+        if (g_host_kv)
+            printf("kv tier: host-pinned KV (ctx %d; indexer pools and recurrent state stay in VRAM)\n", ctx);
+    }
     if (mtp_k > 0) {
         if (mtp_k != 2 && mtp_k != 4) { fprintf(stderr, "--mtp N supports N=2 or 4\n"); return 2; }
         if (temp > 0.f && serve_port == 0) {
@@ -5893,7 +6323,7 @@ int main(int argc, char ** argv) {
         for (int il = 0; il < NBLK; ++il)
             if (!B[(size_t)il].attention) state_init(st_bak[(size_t)il], B[(size_t)il], ctx, s);
         mtp_state.resize(need_global_st ? NBLK + 1 : 0);
-        if (need_global_st) state_init(mtp_state[(size_t)NBLK], Bmtp, ctx, s);
+        if (need_global_st) state_init(mtp_state[(size_t)NBLK], Bmtp, ctx, s, false);
     }
     HIPCHK(hipStreamSynchronize(s));
     // R140: exact session prefix restore.  The cache is single-sequence; `--batch` keeps its own states.
@@ -5949,15 +6379,23 @@ int main(int argc, char ** argv) {
         // one expert of one block costs all three packs; the dense set, the KV cache and the workspace
         // are already allocated, so what is left is the arena's, minus a headroom for the pieces that
         // still allocate per call (the sampler's logits, the trace)
-        size_t headroom = (size_t)1024 * 1024 * 1024;
+        // R154: 256 MB is the remaining small-allocation reserve (head logits, sampler, MTP capture);
+        // the 1 GB reserve used to be arbitrary and stopped the hot-KV cache from fitting beside a
+        // full 256-expert arena at batch 4 / ctx 256K.  Batch/server state pools are accounted below.
+        // R154: with host KV the working set is smaller and 256 MB is enough for the post-arena
+        // slices/stage allocations; the legacy VRAM-KV path keeps its old 1 GB reserve.
+        size_t headroom = (size_t)(g_host_kv ? 256 : 1024) * 1024 * 1024;
         if (mtp_k > 0) {
             headroom += (size_t)NEXP * (Bmtp.ex_gate.slab + Bmtp.ex_up.slab + Bmtp.ex_down.slab);
         }
         if (batch_n > 1 || serve_port > 0) {      // batch / server slot caches, reserved before the arena
             size_t st_b = 0;
-            for (int il = 0; il < NBLK; ++il) st_b += state_bytes(B[(size_t)il], ctx);
-            const size_t bmtp_b = mtp_k > 0 ? state_bytes(Bmtp, ctx) : 0;
+            for (int il = 0; il < NBLK; ++il) st_b += state_vram_bytes(B[(size_t)il], ctx);
+            const size_t bmtp_b = mtp_k > 0 ? state_vram_bytes(Bmtp, ctx, false) : 0;
             headroom += (st_b + bmtp_b) * (size_t)(batch_n > 1 ? batch_n : max_batch);
+            // R154: slices_init() allocates its per-chunk scratch after the arena (g_nb = pre_n).
+            // At pre_n 256 that is ~280 MB; reserve it so serve/batch cannot overcommit the arena.
+            if (pre_n > 128) headroom += (size_t)192 * 1024 * 1024;
         }
         const size_t budget = free_b > headroom ? free_b - headroom : 0;
         size_t per_slab = 0;
@@ -6114,7 +6552,7 @@ int main(int argc, char ** argv) {
             if (mtp_k > 0) {
                 for (int sq = 0; sq < batch_n; ++sq) {
                     mtp_b[(size_t)sq].resize(NBLK + 1);
-                    state_init(mtp_b[(size_t)sq][(size_t)NBLK], Bmtp, ctx, s);
+                    state_init(mtp_b[(size_t)sq][(size_t)NBLK], Bmtp, ctx, s, false);
                 }
             }
             HIPCHK(hipStreamSynchronize(s));
@@ -6281,13 +6719,45 @@ int main(int argc, char ** argv) {
                 const auto ts = std::chrono::steady_clock::now();
                 long mtp_rounds = 0, mtp_kept = 0;
                 for (int sq = 0; sq < batch_n; ++sq) {
+                    int mtp_bad = 0, mtp_d = mtp_k;
+                    bool mtp_quiet = false;
+                    long mtp_quiet_steps = 0;
                     while ((int)out_b[(size_t)sq].size() < ntokens) {
                         const int remaining = ntokens - (int)out_b[(size_t)sq].size();
-                        int D = std::min(mtp_k, remaining);
+                        int D = std::min(mtp_d, remaining);
                         if (D == 3) D = 2;
                         const int base_pos = (int)hist_b[(size_t)sq].size();
                         const int32_t pending = out_b[(size_t)sq].back();
                         std::vector<float> cur_last_x = last_res[(size_t)sq];
+                        if (mtp_quiet) {
+                            std::vector<float> xx = embed_row(pending);
+                            g_dev_x_valid = false;
+                            const std::vector<float> em = ple_row(pending, hist_b[(size_t)sq]);
+                            hist_b[(size_t)sq].push_back(pending);
+                            for (int il = 0; il < NBLK; ++il) {
+                                if (il == 1) {
+                                    if (g_dev_res) xx = down(g_x, DIM);
+                                    xx = ple_insert(B[1], stb[(size_t)sq][1], xx, em, s);
+                                    g_dev_x_valid = false;
+                                }
+                                if (B[(size_t)il].attention)
+                                    xx = attn_block(B[(size_t)il], stb[(size_t)sq][(size_t)il], xx,
+                                                    base_pos, s, nullptr);
+                                else
+                                    xx = gdn_block(B[(size_t)il], stb[(size_t)sq][(size_t)il], xx,
+                                                   base_pos, s);
+                            }
+                            if (g_dev_res) xx = down(g_x, DIM);
+                            last_res[(size_t)sq] = xx;
+                            head_forward(xx, s);
+                            launch_argmax(g_head, g_tok_out, g_pv, g_pi, h_out.rows, s);
+                            HIPCHK(hipStreamSynchronize(s));
+                            int32_t a = 0;
+                            HIPCHK(hipMemcpy(&a, g_tok_out, sizeof(int), hipMemcpyDeviceToHost));
+                            out_b[(size_t)sq].push_back(a);
+                            ++mtp_quiet_steps;
+                            continue;
+                        }
                         MtpDraft dr = mtp_draft(mtp_b[(size_t)sq], cur_last_x, pending, D,
                                                 base_pos, s);
                         std::vector<int32_t> toks((size_t)D);
@@ -6325,6 +6795,13 @@ int main(int argc, char ** argv) {
                             hist_b[(size_t)sq].push_back(toks[(size_t)i]);
                         last_res[(size_t)sq] = new_last_x;
                         ++mtp_rounds; mtp_kept += kept;
+                        if (kept <= 1) {
+                            if (++mtp_bad >= 2) mtp_quiet = true;
+                            else mtp_d = 2;
+                        } else { mtp_bad = 0; mtp_d = mtp_k; }
+                    }
+                    if (mtp_quiet_steps) {
+                        printf("mtp batch seq %d: fallback %ld token(s)\n", sq, mtp_quiet_steps);
                     }
                 }
                 t_dec += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
@@ -6741,7 +7218,9 @@ int main(int argc, char ** argv) {
             const auto ts = std::chrono::steady_clock::now();
             int32_t pending_next = next_token;
             std::vector<float> cur_last_x = last_x;
-            long mtp_rounds = 0, mtp_kept = 0;
+            long mtp_rounds = 0, mtp_kept = 0, mtp_quiet_steps = 0;
+            int mtp_bad = 0, mtp_d = mtp_k;
+            bool mtp_quiet = false;
             double t_dr = 0, t_bk = 0, t_vf = 0, t_hd = 0, t_rr = 0;
             while ((int)out_ids.size() < ntokens) {
                 const int remaining = ntokens - (int)out_ids.size();
@@ -6750,10 +7229,41 @@ int main(int argc, char ** argv) {
                     ++produced;
                     break;
                 }
-                int D = std::min(mtp_k, remaining);
+                int D = std::min(mtp_d, remaining);
                 if (D == 3) D = 2;
                 const int base_pos = (int)processed_ids.size();
                 HIPCHK(hipStreamSynchronize(s));
+                if (mtp_quiet) {
+                    // Speculation stays off for the rest of this run; block-40 state is no longer read.
+                    std::vector<float> xx = embed_row(pending_next);
+                    g_dev_x_valid = false;
+                    const std::vector<float> em = ple_row(pending_next, hist);
+                    hist.push_back(pending_next);
+                    for (int il = 0; il < NBLK; ++il) {
+                        if (il == 1) {
+                            if (g_dev_res) xx = down(g_x, DIM);
+                            xx = ple_insert(B[1], st[1], xx, em, s);
+                            g_dev_x_valid = false;
+                        }
+                        if (B[(size_t)il].attention)
+                            xx = attn_block(B[(size_t)il], st[(size_t)il], xx, base_pos, s, nullptr);
+                        else
+                            xx = gdn_block(B[(size_t)il], st[(size_t)il], xx, base_pos, s);
+                    }
+                    if (g_dev_res) xx = down(g_x, DIM);
+                    cur_last_x = xx;
+                    processed_ids.push_back(pending_next);
+                    out_ids.push_back(pending_next);
+                    ++produced;
+                    ++mtp_quiet_steps;
+                    head_forward(xx, s);
+                    launch_argmax(g_head, g_tok_out, g_pv, g_pi, h_out.rows, s);
+                    HIPCHK(hipStreamSynchronize(s));
+                    int32_t a = 0;
+                    HIPCHK(hipMemcpy(&a, g_tok_out, sizeof(int), hipMemcpyDeviceToHost));
+                    pending_next = a;
+                    continue;
+                }
                 auto q0 = std::chrono::steady_clock::now();
                 MtpDraft dr = mtp_draft(mtp_state, cur_last_x, pending_next, D, base_pos, s);
                 const std::vector<int32_t> & drafts = dr.d;
@@ -6806,10 +7316,16 @@ int main(int argc, char ** argv) {
                 }
                 pending_next = args[(size_t)last_idx];
                 ++mtp_rounds; mtp_kept += kept;
+                if (kept <= 1) {
+                    if (++mtp_bad >= 2) mtp_quiet = true;
+                    else mtp_d = 2;
+                } else { mtp_bad = 0; mtp_d = mtp_k; }
             }
-            printf("mtp: %ld round(s), average kept %.2f of %d; draft %.0f bk %.0f verify %.0f head %.0f rerun %.0f ms\n",
+            printf("mtp: %ld round(s), average kept %.2f of %d; draft %.0f bk %.0f verify %.0f head %.0f rerun %.0f ms",
                    mtp_rounds, mtp_rounds ? (double)mtp_kept / mtp_rounds : 0.0, mtp_k,
                    t_dr*1e3, t_bk*1e3, t_vf*1e3, t_hd*1e3, t_rr*1e3);
+            if (mtp_quiet_steps) printf("; fallback step(s) %ld", mtp_quiet_steps);
+            printf("\n");
             last_x = cur_last_x;
             t_decode += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
             next_token = -1;

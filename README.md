@@ -3,10 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R153);
-`PREFILL.md` is the prefill/serving plan.
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R154);
+`PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
+(Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
+replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
+not yet implemented in this qwen4exp runner.
 
-## Status (R153)
+## Status (R154)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -14,15 +17,19 @@ top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
 - **Prefill**: chunked shared-state prefill, **939 tok/s** on the 3664-token
   prompt (ctx 4096) and **904 tok/s** on 29.3K tokens (ctx 32768) at full
   residency; repeated chunks 64/128/256 produce bit-identical logits.  Long
-  context hybrid prefill now groups consecutive tokens into chunk-MoE groups
-  over a spare-expert LRU cache: 7.3K prompt at ctx 128K **614 tok/s** (was
-  93, 6.6x), ctx 256K **320 tok/s** (was 52, 6.2x), logits byte-identical.
-- **Decode**: device FFN + expert arena + hybrid residency; **~60 tok/s** at
-  4K-32K, **55.9 tok/s** at ctx 128K, **43.5 tok/s** at ctx 256K (single-seq,
-  model-dependent).  VRAM budget fixed (`state_bytes` 2x overcount removed,
-  server/batch no longer reserve unused global KV; clean error when
-  ctx/batch/MTP pools + spare slabs do not fit; ctx 1M max-batch 1 starts with
-  7 resident + 8 spare, max-batch 2 rejects cleanly).
+  context hybrid prefill groups consecutive tokens into chunk-MoE groups over a
+  spare-expert LRU cache; with the R154 host-KV tier p4080 at ctx 262144 is
+  **627 tok/s** (was 355 hybrid / 178 before hot cache), and a full
+  **234560-token prompt** at ctx 262144 completed in 643.4 s = **365 tok/s**.
+- **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
+  tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
+  direct-mapped hot cache of QSA-selected blocks.  **~60-62 tok/s** at 4K-256K
+  single-seq (ctx 262144 p4080 62.3), **114.1 tok/s aggregate** batch 4 p1820
+  ctx 256K, **106.8 tok/s aggregate** batch 2 fox ctx 256K (was 35.2).  Host-KV
+  and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x
+  overcount removed, server/batch omit unused global KV, 256 MB host-KV
+  headroom + pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M
+  max-batch 2 now start).
 - **Serving**: persistent HTTP server (`--serve`) with continuous batching
   (`--max-batch 4`), exact session prefix cache (async snapshot copies, atomic
   RAM/disk spill, disk metadata indexed across restarts, shared-prefix reuse,
@@ -30,7 +37,10 @@ top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
   cancellation, OpenAI `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
   structured error/health/stats. Cached 3664-token extension: 3.957 s ->
   **0.215 s** wall; 30 s soak 213 requests / 0 errors / stable fds (8 h soak
-  still open).
+  still open).  Lone vs two concurrent requests produced identical greedy
+  output texts in the R154 determinism check (snapshots replay stored state,
+  not a recomputation; arbitrary mixed-schedule bit-identical logits are not
+  promised).
 - **Multi-sequence / batch**: `--batch N --prefill-chunk P` shares dense/MoE
   projections across sequences (~950 tok/s aggregate prefill, ~156 tok/s
   aggregate decode at batch 4 on short prompts); power-of-two schedules.
@@ -47,8 +57,11 @@ top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
   and replays indexer ring/pool state, and block-40 draft indexer state is
   snapshotted/replayed on rejects; measured 2.06x on a 3501-token repetitive
   prompt and 1.93x on a 2041-token prompt crossing the indexer threshold, both
-  exact. Rejected for non-greedy `--batch`/single runs and `--prefill-chunk`
-  below `mtp_k` (plus serve chunk below max-batch).
+  exact. Low-acceptance text adapts draft depth 4 -> 2 -> off after two
+  `kept <= 1` rounds (p4080 random 16 tokens recovers 35.9 -> **59.0 tok/s**
+  vs 61.9 non-MTP; repetitive prompt stays 121.8 tok/s, 1.97x; exact output).
+  Rejected for non-greedy `--batch`/single runs and `--prefill-chunk` below
+  `mtp_k` (plus serve chunk below max-batch).
 
 ## Build
 

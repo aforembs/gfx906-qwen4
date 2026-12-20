@@ -615,3 +615,16 @@ worse than 2, so 40 layers do not compound a single stage's change).
    rather than the arithmetic?  (Item 0 answers this; it decides whether 5 is 2 days or 4.)
 4. Whether a 32-token chunk's KV writes can be done as one launch (48 cells is the current batched
    form, R35) -- the in-chunk causal order means the cell order *is* the mask (R65).
+
+**Updated by R154 (2026-12-20):** long-context KV moved to a pinned host tier at ctx >= 131072
+(`GFX906_QWEN4_HOST_KV` override), with a VRAM mirror of cells < 2048 and a direct-mapped VRAM hot
+cache of the QSA-selected 4-cell blocks (85.8% block repeat measured on p4080 at 256K).  Full 256
+arena residency now fits at ctx 256K batch 4; p4080 ctx 262144 prefill 178 -> **627 tok/s**
+(decode 62.3), batch 4 p1820 ctx 262144 prefill 210 -> **710 tok/s aggregate**, decode **114.1
+tok/s aggregate** (256K target >=95 met), batch 2 short fox ctx 262144 decode **106.8 tok/s
+aggregate** (was 35.2); 234560-token prompt at ctx 262144 completed in 643.4 s = **365 tok/s**.
+Host KV on/off logits are byte-identical (ctx 4096 md5 `74bb44c9…`, ctx 262144 p4080 md5
+`bc06ffdf…`); adaptive MTP drops draft depth 4 -> 2 -> off after low-acceptance rounds, recovering
+p4080 random 35.9 -> **59.0 tok/s** (non-MTP 61.9) while keeping 1.97x on repetitive prompts.  P5's
+dense tail / K-split stream-K item remains unpriced and untouched (no arithmetic or reduction-order
+changes).

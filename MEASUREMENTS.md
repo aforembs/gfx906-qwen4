@@ -58,6 +58,10 @@ packs: UD-Q4_K_XL 17.63 GB, UD-Q8_K_XL 22.87 GB
 
 ### Qwen3.8-Flash-Next (`qwen4_exp`)
 
+> Historical measurements for the former `qwen4exp` scale model.  In `PLAN.md` the other-model
+> target was replaced on 2026-12-20 by **NemoChonk-Nano-95B-A7B-Preview** (`nemochonk`, see R154
+> and PLAN §9); the numbers below remain as R41-R45 history.
+
 ```
 hidden 2560, 48 layers = 36 GDN + 12 full attention (every 4th)
 full attention: 24 q heads / 2 kv heads / head_dim 256, partial rotary 0.25
@@ -9765,3 +9769,71 @@ P5's numeric prefill gate (>=500 tok/s at 32K) is therefore met at **904 tok/s**
 is unaddressed and the K-split stream-K tile stays the unpriced dense item.  No arithmetic or chunk
 schedule change in this round.  All regression gates remain green (`verify` KL 5.937e-03 / argmax 198,
 chunks bit-identical, smoke rc0, `r26_forward` 549/549).
+
+## R154 — Host-resident KV tier, hot selected-block cache, long-prompt support, adaptive MTP (2026-12-20)
+
+Long-context Qwen4 was paying 2.85 GB of VRAM **per 256K slot** for the full QSA KV cache even
+though each attention layer only reads 2051 cells (22.3 MB over the 10 layers).  R154 moves the
+full KV arrays into pinned mapped host memory at ctx >= 131072 (`GFX906_QWEN4_HOST_KV=0/1`
+overrides), keeps indexer pools, GDN recurrence, a VRAM mirror of the first 2048 cells, and a
+direct-mapped hot cache of the selected 4-cell blocks in VRAM.  The arena therefore regains full
+256-expert residency at 256K batch/server, and long prompts are no longer blocked by VRAM.
+
+- **Host KV serial path**: `State.kv_host`; `kv_alloc` uses `hipHostMalloc(..., hipHostMallocMapped)`
+  for `kq/kd/vq/vd`; kernels read the pinned arrays directly.  `state_vram_bytes` excludes host KV,
+  and all state paths (`state_init/copy/zero`, save/load, `serialize_state_st`/`deserialize_state_st`)
+  handle host pointers.
+- **Hot selected-block cache** (`hot_nb = pow2 <= 4096`, `hot_cache_bytes`): `k_kv_hot_gather`
+  uses one 64-thread block per selected 512-block (plus tail blocks) to copy selected cells into a
+  compact VRAM selection buffer; a block tag protocol keeps repeated blocks across tokens,
+  serving repeated selections from VRAM.  Both single-token attention and QSA prefill chunks use the
+  compact path (prefill loops per token over the chunk's gathered top-k).  `GFX906_QWEN4_QSA_STATS=1`
+  reports block repeat; p4080 ctx 262144 tokens 8 measured **85.8% repeat** (30763/35840, 70 calls).
+- **VRAM mirror of cells < 2048**: per attention state 22.3 MB mirrors the dense prefix so
+  pre-2048 chunk prefill and dense decode never read host KV; writes update both host and mirror,
+  state restore copies the restored prefix into the mirror.  `state_vram_bytes` reserves it.
+- **Headroom fix**: base reserve reduced 1024 -> 256 MB only when host KV is on (so full 256 arena +
+  hot cache + mirror fits at ctx 256K batch 4); legacy VRAM-KV path keeps 1024 MB.  Serve/batch
+  `pre_n > 128` reserves an extra 192 MB for `slices_init` (g_nb = pre_n) so post-arena allocations
+  cannot OOM.  `--serve --ctx 262144 --max-batch 4 --mtp 4` now starts (229 resident + 8 spare at
+  pre_n 256); `--ctx 1048576 --max-batch 2` now starts (236 + 8).
+- **Exactness**:
+  - ctx 4096 p1820 host KV on, chunk 256 and chunk 64: logits md5 `74bb44c90a2d3ae5f217044086a7f78a`
+    identical to the VRAM-KV baseline (bit-exact, hot cache + mirror active).
+  - ctx 262144 p4080 4 tokens: host KV full 256 arena vs `GFX906_QWEN4_HOST_KV=0` hybrid
+    202 resident + 8 spare: logits md5 `bc06ffdf3b8bac0f71d754e60b1e69c7` **identical**.
+  - state save/load with host KV: saved 2048 tokens (89 MB), reloaded prefix at 0.167 s
+    (12444 tok/s vs 2.323 s full prefill), text match, decode 61.1 tok/s.
+- **Measured** (greedy, chunk 256 unless noted):
+  - p4080 ctx 262144: arena 256; **prefill 5.842 s = 627 tok/s**, decode 62.3 tok/s (4 tokens) /
+    61.2 tok/s (8 tokens).  `HOST_KV=0` hybrid 202+8: prefill 10.308 s = 355 tok/s, decode 49.6.
+  - p4080 ctx 4096 full residency: prefill 3.900 s = 939 tok/s (R153 unchanged); decode 60.8.
+  - p1820 ctx 4096 host KV forced: prefill 2.278 s = 911 tok/s (dense prefix mirror), decode 61.0.
+  - Batch 4 p1820 ctx 262144: arena full 256; **prefill 11.688 s = 710 tok/s aggregate**, decode
+    8 tokens each 0.245 s = **114.1 tok/s aggregate**; sequences agree.  (R150's 256K aggregate
+    target >=95 is met.)
+  - Batch 2 short fox ctx 262144: arena full 256; prefill 20 tokens 0.103 s = 195 tok/s aggregate,
+    decode 16 tokens each 0.281 s = **106.8 tok/s aggregate** (was 35.2 tok/s at 137 resident).
+  - Full long prompt: 234560 tokens at ctx 262144 with host KV: prefill **643.432 s = 365 tok/s**,
+    decode 1 token 45.2 tok/s; completes inside 16 GB VRAM with full 256 arena.
+- **Adaptive MTP for low-acceptance text**: after two consecutive rounds with `kept <= 1`, the
+  drafter depth drops 4 -> 2 on the first low round and speculation is disabled after the second
+  (`mtp_quiet` single/batch; server sets `use_mtp=false` and the job rejoins the batched non-MTP
+  decode path).  Block-40 state is not maintained once speculation is off.  Exact greedy output
+  preserved in all tests:
+  - p4080 ctx 4096 tokens 16: non-MTP 61.9 tok/s, mtp4 **59.0** tok/s (R149: 35.9), 2 rounds kept
+    1.00 then 13 fallback steps, exact text.
+  - p1820 ctx 4096 tokens 16: non-MTP 61.0, mtp4 **56.8** (R149: 47.6), exact text.
+  - repeat_rep high acceptance tokens 16: mtp4 **121.8** vs 61.8 (1.97x), kept 4.00/4, exact.
+  - batch 2 p1820 ctx 4096 tokens 8: non-MTP 89.3 agg, mtp4 48.5 agg (adaptive fallback is
+    sequential per sequence, loses batch sharing), exact batch text.
+  - server ctx 4096 max-batch 2 p1820 tokens 8: mtp4 139 ms decode vs 114 ms non-MTP, output identical;
+    job returns to batched decode after the probe rounds.
+- **Cache/serving determinism (R151 follow-up)**: lone vs two concurrent server requests on p1820 /
+  p4080 (ctx 4096, chunk 256, max-batch 2, greedy 6 tokens) produced identical output texts
+  (`[True, True]`).  Snapshot restore replays the stored state, not recomputed arithmetic; chunk
+  depth depends on concurrency/mixed scheduling, so bit-identical logits under arbitrary future
+  schedules are not promised even though greedy outputs matched here.
+- **Gates**: `make smoke` rc 0; `r26_forward` **549/549**; `--verify` argmax **198**, max |dlogit|
+  **1.152e+00**, KL **5.937e-03**; `--verify --mtp 4` same; chunk 64/256 host-KV logits identical;
+  all exactness gates above; MTP/adaptive output exact vs non-MTP.

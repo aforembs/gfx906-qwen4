@@ -29,10 +29,15 @@ Q8_0).  That floor is a property of the comparison, not of the engine.
 ## 0. Verdict first
 
 **The target is not a memory problem, it is a scheduling problem, and it is reachable
-with 16 GB.**  The engine targets one architecture in two sizes, both hybrid-attention
-MoE and both `qwen4exp`: **Qwen4-35B-A3B**, the file this box actually serves
-(R52), and Qwen3.8-Flash-Next, the larger sibling the existing engine runs at 42
-tok/s (R41-R45).  Inkling-2-Mini was dropped as a target on 2026-12-05; its
+with 16 GB.**  The shipped `qwen4exp` target is **Qwen4-35B-A3B**, the file this
+box actually serves (R52).  The planned second model was **Qwen3.8** (historical R41-R45 numbers); on
+2026-12-20 it was replaced as the other-model target by **Mistral 5
+NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B
+active, `nemochonk` architecture: 40 fused blocks = 72 sublayers, 32 GDP
+recurrence, 8 DSA sparse-attention, 28 latent-shortcut MoE + 4 dense, 512
+experts top-10, 3-stream wide residual, 262144 Tekken vocab).  NemoChonk is a
+separate architecture and port target, not a `qwen4exp` re-baseline and not yet
+implemented in this runner.  Inkling-2-Mini was dropped on 2026-12-05; its
 numbers stay in R1-R51 as history.
 
 * **Qwen4-35B-A3B**: 30 GDN layers + **10** full-attention layers out of 40 (the
@@ -48,18 +53,25 @@ numbers stay in R1-R51 as history.
   layout fix that took the scan from 158 to **384-440 GB/s**, that is **1.45 ms/token
   at 256K and 2.55 ms at 1M**.  The bytes are the finding and they scale with the
   context; the Q8 pooled-key format would halve them.
-* **Qwen3.8-Flash-Next**: the same shape at 12 full-attention layers of 48.  Q8 KV
-  at 256K = **3.42 GB** (R45; the 6.6 GB this line used to say is the *fp16* cache
-  the existing engine keeps), working set 12 x 2051 x 1088 B = **26.8 MB**.
+* **NemoChonk-Nano-95B-A7B-Preview (replacement other-model target)**: a different
+  hybrid architecture, not `qwen4exp`: 40 fused blocks / 72 sublayers (32 GDP
+  gated delta product with 24 heads, 8 DSA MQA layers with 16Q/1KV d=256 and a
+  4-head top-2048 indexer, 28 latent-shortcut MoE blocks with 512 experts top-10
+  and latent 768/inter 4096, 4 dense).  Local Unsloth UD-Q4_K_XL GGUF is
+  **49.72 GiB** (49.505 GB tensor data: F32 541, Q8_0 359, MXFP4 52 tensors;
+  40 blocks, embd 3072, dims 4096, vocab 262144); native BF16+MXFP4 is 63.33 GB.
+  It cannot fit 16 GB VRAM and needs a MXFP4/Q4_K port plus host/SSD expert tier.
 
 That last line is the design's keystone: at 256K the attention kernel must touch
 22-27 MB per token, not gigabytes.  Stream the latter and you get 5 tok/s; gather
 the former out of a small VRAM block-LRU and 256K costs the same as 8K.  The engine
 exists to make that true, and to spend the VRAM the KV no longer needs on experts.
 
-**The Q8 that matters is the KV cache, not the weights.** Qwen3.8-Flash-Next at Q8
-weights would be 188 GB, i.e. 6x the card and 3x the RAM -- that is not a goal.
-**Qwen4-35B-A3B is the deployment the plan is written against**: 14.03 GB on the GPU
+**The Q8 that matters is the KV cache, not the weights.**  The former Qwen3.8
+scale case at Q8 would have been 188 GB; NemoChonk's local UD-Q4_K_XL is 49.72 GiB
+and its native BF16+MXFP4 checkpoint is 63.33 GB -- neither is a single-16-GB
+deployment.  **Qwen4-35B-A3B is the deployment the plan is written against**:
+14.03 GB on the GPU
 (1.92 dense + 12.11 experts; the 1.02 GB BF16 token embedding and the 0.49 GB MTP head
 stay out of it) fits the *disk* trivially and at 256K leaves 10.2 GB of VRAM for
 **8644 of its 10240 expert slabs (84%)** -- at 64K the expert set is *entirely* resident
@@ -73,8 +85,7 @@ Realistic ceiling after this plan, single stream / B=4 aggregate:
 | --- | --- | --- |
 | **Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 256K** | no engine support (`llama.cpp` only) | **100 tok/s as a phase sum with every phase measured** (R52-R57: two layer classes, the GDN step priced cold, the indexer, the PLE layer); 200+ @ B=4 projected.  *The phase sum is the previous file's kernels; this file's byte-driven projection is 125 tok/s (R73)* |
 | Qwen4-35B-A3B, **1M** (declared) | not enabled anywhere | **90 tok/s** as built (1.93 ms of indexer on a 9.1 ms trunk), ~96 with Q8 pooled keys; **55** with all 11.41 GB of KV resident (R55/R57) |
-| Qwen3.8-Flash-Next IQ3_XXS, 8K ctx | 42 tok/s | 60-70 tok/s (**67.1-67.2 measured at the file's geometry with every phase the file names, R41-R43**) |
-| Qwen3.8-Flash-Next IQ3_XXS, **256K** | not enabled (5 tok/s if naively streamed) | **35-45 tok/s**, 90-110 tok/s @ B=4 |
+| NemoChonk-Nano-95B-A7B-Preview, UD-Q4_K_XL | not implemented here (Strata CUDA reference only) | **new port target**: 49.72 GiB / 95B total, 6.7B active; requires MXFP4/Q4_K kernels + host/SSD expert tier (no gfx906 estimate yet) |
 | Prefill | 144-242 tok/s | 500-800 tok/s |
 
 The Qwen4 row is a *phase sum*, not an engine run: **30 recurrent layers at
@@ -146,7 +157,8 @@ kernel launches each). A fused, launch-light graph should take it to 6-7 ms.
 * No training, no LoRA hot-swap, no vision tower in v1 (both models ship one;
   the mmproj files are small and can come later).
 * Not a general model zoo. One architecture (`qwen4_exp`) in two sizes --
-  Qwen4-35B-A3B as the target, Qwen3.8-Flash-Next as the scale case -- plus the
+  Qwen4-35B-A3B as the target, NemoChonk-Nano-95B-A7B-Preview as the replacement
+  other-model port target (formerly Qwen3.8) -- plus the
   existing Strata build as the regression baseline.  Inkling-2-Mini is out (R52).
 
 ### 3.1.1 Kernel rules (all learned the hard way, 2026-11-25)
@@ -280,10 +292,11 @@ host:  scheduler (continuous batching, chunked prefill, prefix cache, MTP verify
 ### 3.4 Memory planner (the part that makes 256K fit)
 
 VRAM is allocated in this order, and the trade-off is explicit (Qwen4-35B-A3B's
-numbers; Qwen3.8's are the same shape with 4.12 GB dense and 1.62 MB slabs):
+numbers; the former Qwen3.8 comparison used 4.12 GB dense and 1.62 MB slabs, while
+NemoChonk is a different 95B/6.7B-active architecture (49.72 GiB UD-Q4_K_XL local);
 
 ```
-1. dense weights        1.92 GB (Qwen4 GSQ-RCO IQ3_XXS) / 4.12 GB (Qwen3.8 IQ3_XXS) - always resident
+1. dense weights        1.92 GB (Qwen4 GSQ-RCO IQ3_XXS); NemoChonk UD-Q4_K_XL tensor data is 49.505 GB total - always resident
 2. KV, two classes      indexer-gathered set | GDN recurrent state   (Q8: 2.85 GB at 256K for
                         Qwen4 -- against 21.5 GB as fp16 at 1M, R45/R52)
 3. expert slots         whatever is left / 1.183 MB per (layer, expert) slab, mean -- the file
@@ -303,9 +316,9 @@ KV classes, because treating them alike is what kills 256K:
 
 | class | who | storage | cost |
 | --- | --- | --- | --- |
-| indexer-gathered | 10 slots (Qwen4) / 12 (Qwen3.8) | paged blocks of 256 cells, Q8, LRU in VRAM with async copy-in | **22.3 MB/step** gathered (Qwen4), 2.85 GB resident at 256K |
+| indexer-gathered | 10 slots (Qwen4) / 8 DSA layers (NemoChonk) | paged blocks of 256 cells, Q8, LRU in VRAM with async copy-in | **22.3 MB/step** gathered (Qwen4), 2.85 GB resident at 256K; Qwen4 R154 puts it in pinned host RAM + VRAM hot cache |
 | indexer **scan** | the same 10 slots | one fp16 pooled key per 4 cells, resident | **16.8 MB/layer at 256K, 67 MB at 1M** -- read *every* step, 3x the gathered bytes at 256K and 30x at 1M (R55) |
-| recurrent | 30 GDN layers (Qwen4) / 36 (Qwen3.8) | fp32 state, resident, snapshotted for the prefix cache | **62.9 MB** (Qwen4: 32 heads x 128x128 fp32, R54), 113 MB (Qwen3.8) |
+| recurrent | 30 GDN layers (Qwen4) / 32 GDP layers (NemoChonk) | fp32 state, resident, snapshotted for the prefix cache | **62.9 MB** (Qwen4: 32 heads x 128x128 fp32, R54); NemoChonk GDP 24 heads dk128 dv64 + Householder-3 |
 
 There is no sliding-window class any more: neither Qwen has one, and the SWA ring
 left with Inkling (R52).
@@ -362,7 +375,7 @@ number of random reads on the miss path.
 
 ### 3.6 Expert scheduler
 
-10240 (layer, expert) pairs for Qwen4 (40 x 256) and 24576 for Qwen3.8
+10240 (layer, expert) pairs for Qwen4 (40 x 256) and 14336 for NemoChonk (28 MoE blocks x 512)
 (48 x 512).  Three tiers, matching today's working mechanism but with two additions:
 
 1. **Profile-ranked resident set** (already proven: 82% hit) sized by the planner.
@@ -398,9 +411,9 @@ SSD tier is for the expert misses and for running both models warm (R52/R73).
 | `attn_sink` | global layers: split-K flash decoding, Q8 K/V, online softmax, int8 QK |
 | `qsa_score` / `qsa_topk` / `qsa_expand` | the indexer, **written (R55)**: the scan at **384-440 GB/s** (verified to 2.4e-07, and to 9.5e-07 on the file's own q/k at 3921 cells (R72); the 32-lane layout that got there is worth 3x over the first one), a top-512 by two-round histogram (**96 us a layer, launch bound** -- 10 kernels that each wait on the previous; measured, **not yet gated**: 8-110 of 512 off at the boundary), and the block->cell expansion (verified cell for cell).  **At 1M the indexer is 2.55 ms/token**; the gathered attention it selects is 0.22 GB |
 | `kv_write` | the Q8 cell every layer-slot produces: one lane per 32-value block, serial inside it, the host packer's quantiser byte for byte; `k_kv_write_jobs` takes 48 cells in one launch (R35: 6.4 us per cell, 19 us for 48) |
-| `gdn_step` | gated delta-net, **written and verified (R54)**: five kernels in `gdn.hpp` -- conv+silu, qk L2 norm, gate/beta, the step (32 lanes per state row, 8 rows a block, 480 GB/s warm / 335 cold on 4.19 MB), gated RMSNorm.  30 of Qwen4's 40 trunk layers, 36 of Qwen3.8's 48.  The step's arithmetic is 19% of its time; the other 81% is the 2.10 MB state, so the next lever is the four ramp-bound launches around it (0.21 ms/token, R54) |
-| `router_topk` | 2048x256 (Qwen4) / 2560x512 (Qwen3.8) GEMV + sigmoid/top-k, one entry point (`launch_router`): the selection uses `__ballot` instead of an index butterfly (+10-15%), and above 256 experts the GEMV's last block runs it in the same launch (1.20x at 512, 0.97x at 128 -- R39) |
-| `experts_grouped` | applies K experts to their token groups, int8 dot, one wave per expert row-block.  For the model this box runs: `k_gemv_moe_union_iq3s` for gate\|up (29.8 us, 242 GB/s, K=2048 -> 64 lanes, no idle ones) and `k_gemv_moe_union_q4k_any` for down (**14.3 us, 330 GB/s**, K=512 -> 16 lanes, four rows per wave, bit-identical to the 64-lane arm, R53); for Qwen3.8's packs `iq2xxs`/`q2_0`/`iq4nl` at 2 rows per wave below 96 blocks (R21-R25).  **Lanes-per-row is still unapplied to `_q20`, `_iq4nl`, `_iq2xxs`, `_iq2xs`** -- their K=640/1152 unions run at 240/211 GB/s with 44-46 of 64 lanes idle (R53).  **On the current reference file this row has to dispatch on the tensor's type per layer** (R73): the unions exist for IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_XS, IQ4_NL, Q4_K and Q2_0, `r26`'s switch knows only two of them, and **IQ1_M has no kernel at all** -- it is blk.1's gate\|up, 2 x 58.7 MB, and nothing else in the file |
+| `gdn_step` | gated delta-net, **written and verified (R54)**: five kernels in `gdn.hpp` -- conv+silu, qk L2 norm, gate/beta, the step (32 lanes per state row, 8 rows a block, 480 GB/s warm / 335 cold on 4.19 MB), gated RMSNorm.  30 of Qwen4's 40 trunk layers; NemoChonk has 32 GDP recurrent sublayers (24 heads, dk128/dv64, Householder-3).  The step's arithmetic is 19% of its time; the other 81% is the 2.10 MB state, so the next lever is the four ramp-bound launches around it (0.21 ms/token, R54) |
+| `router_topk` | 2048x256 (Qwen4) / 2560x512 (former Qwen3.8) GEMV + sigmoid/top-k, one entry point (`launch_router`): the selection uses `__ballot` instead of an index butterfly (+10-15%), and above 256 experts the GEMV's last block runs it in the same launch (1.20x at 512, 0.97x at 128 -- R39); NemoChonk uses a normalized-sigmoid top-10 over 512 experts |
+| `experts_grouped` | applies K experts to their token groups, int8 dot, one wave per expert row-block.  For the model this box runs: `k_gemv_moe_union_iq3s` for gate\|up (29.8 us, 242 GB/s, K=2048 -> 64 lanes, no idle ones) and `k_gemv_moe_union_q4k_any` for down (**14.3 us, 330 GB/s**, K=512 -> 16 lanes, four rows per wave, bit-identical to the 64-lane arm, R53); for Qwen3.8's packs `iq2xxs`/`q2_0`/`iq4nl` at 2 rows per wave below 96 blocks (R21-R25).  **Lanes-per-row is still unapplied to `_q20`, `_iq4nl`, `_iq2xxs`, `_iq2xs`** -- their K=640/1152 unions run at 240/211 GB/s with 44-46 of 64 lanes idle (R53).  **On the current reference file this row has to dispatch on the tensor's type per layer** (R73): the unions exist for IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_XS, IQ4_NL, Q4_K and Q2_0, `r26`'s switch knows only two of them, and **IQ1_M has no kernel at all** -- it is blk.1's gate\|up, 2 x 58.7 MB, and nothing else in the file.  **NemoChonk's local UD-Q4_K_XL is MXFP4/Q8_0/F32 (52 MXFP4 tensors) and needs MXFP4/Q4_K grouped-union kernels** |
 | `qsa_topk`, exactness | **exact as a set since R84**: the boundary bin is collected and ranked by (score desc, index asc) instead of being taken in atomic-arrival order, so 0 of 512 ids differ from `qsa_topk_ref` at zero tolerance (rung 35, r24 at 16k/64k/256k/1M) -- and the reference's own exact selection is llama.cpp's 512 of 512 (R72).  Cost of the ranking launch: 35.6 -> 36.0 us a layer at 256K, 31.1 -> 36.8 at 1M.  R72's 168-of-512 gap is closed; what remains of the phase is P4's fusion |
 | `ple_index` / `ple_gather` | the per-layer n-gram table, **written (R56)**: 16 (64-bit mul, xor, mod) chains a token (4.8-5.0 us; 153 ns/token when 32 are batched) and 16 IQ4_NL rows of 72 B gathered bit-exact from **11.52 GB** (2.8 us a launch, 110 ns a token batched).  It is a latency phase, not a bandwidth one: an 8 MB table costs the same as a 2 GB one, and the SSD tier would make it 1.6 ms/token (17%).  **The current file's table is Q8_0 (21.76 GB, rows of 136 B, 2176 B/token): the Q8_0 gather is the one kernel this phase is missing (R73)** |
 | `mtp_verify` | batched forward of 4-8 drafted tokens + acceptance mask |
@@ -411,7 +424,7 @@ Qwen4's is one tensor of **21.76 GB at Q8_0** in the current reference file (11.
 previous one, R73): 16 heads of ~10 M rows x 128 values (`ple.ngram_size` 3, `heads_per_ngram` 8, so
 `(3-1) x 8 = 16` heads), read for one layer only (`ple.layers` [1]).  A token gathers **16 rows of 128
 values = 2176 B (Q8_0) or 1152 B (IQ4_NL) in 16 random reads** -- a latency problem in 11-22 GB, not a
-bandwidth one.  Qwen3.8's is 28.8 GB on SSD.
+bandwidth one.  The former Qwen3.8 engram table was 28.8 GB on SSD; NemoChonk has no PLE/engram table.
 
 So: **the file, mmap'd, on the SSD -- and nothing else (decision, 2026-12-08).**  No pinning, no
 pre-load, no LRU of hot rows and no copy into the RAM tier: 2176 B a token touches 16 random rows,
@@ -431,8 +444,8 @@ Qwen4's is the 41st block -- a full-attention, indexer-compressed block that is 
 complete decoder layer plus `nextn` tensors, and the separate
 `mtp-Qwen4-35B-A3B-Q8_0.gguf` (32 tensors, 2.00 GB) carries the whole block at Q8_0,
 so drafting costs 2 GB of VRAM beside the trunk's 14.03 GB (R73; the GSQ-RCO file
-carries the MTP block *inside* the model as blk.40, Q4_K, 0.49 GB) -- and Qwen3.8's is hybrid
-with rope 1e7.  Draft 4-8
+carries the MTP block *inside* the model as blk.40, Q4_K, 0.49 GB).  NemoChonk ships an
+external MTP GGUF (`mtp-Q8_0.gguf`) with adaptive depth 1..5; its port is separate.  Draft 4-8
 tokens, verify in one batched forward, roll back KV by block. Expected 1.6-2.0x
 (**untouched as of R72, and it is not a small add:** the MTP block lives in a second file, so the
 loader has to hold two mmaps and resolve `blk.40.nextn.*` from the other one, and the harness needs a
@@ -465,10 +478,11 @@ Each gate is a number, measured with the harness from P0, on this machine.
 The context size is a switch from P1 onwards: `include/gfx906-qwen4/ctx.hpp` defines 64k /
 128k / 256k with the KV accounting, and both `bench/r6_layer.hip --ctx` and
 `tools/roofline.py --ctx` take those names (R12).  At 256k the measured decode path
-costs Qwen3.8-Flash-Next 4.2 ms of attention (52 MB per step, because the indexer
-keeps the working set at 2051 cells) and Qwen4-35B-A3B **1.03 ms** (22.3 MB per
-step, 10 layers) -- the plan's keystone, measured (R45/R52).  The 1M context
-Qwen4 declares is the same per-step cost with 11.41 GB of KV resident (R52).
+cost the former Qwen3.8 case 4.2 ms of attention (52 MB per step, because the
+indexer keeps the working set at 2051 cells) and Qwen4-35B-A3B **1.03 ms** (22.3 MB
+per step, 10 layers) -- the plan's keystone, measured (R45/R52).  The 1M context
+Qwen4 declares is the same per-step cost with 11.41 GB of KV resident (R52);
+R154 keeps that KV in pinned host RAM with a VRAM hot cache/mirror instead.
 
 P2 status (2026-11-28, R21/R22): the expert GEMV and its union now read the pack the file
 actually contains -- IQ4_NL down to 0.5625 B/value in registers, `V_PERM_B32` instead of an LDS
@@ -584,10 +598,10 @@ that target is gone with Mini (R52).  For the two Qwens the kernel is already in
 budget -- Qwen4's attention is 53.3 us of 220 per layer, 24% -- so attention's share of
 the token is a *layer count* question, not a kernel one.
 | P2 (2 wk) | MoE: router, grouped experts, 3-tier arena, planner; int8 QK attention | Qwen4 GSQ-RCO IQ3_XXS 8K: >=110 tok/s single stream, hit rate measured on a Qwen4 routing trace |
-| P3 (2 wk) | the `qwen4exp` half: **GDN step (R54)**, **QSA indexer (R55)**, **PLE read (R56)** -- all three written, and the engram insert `build_ple` composed (R66/R69) | **Qwen4 8K >= 110 tok/s**, KL < 0.01; Qwen3.8 IQ3_XXS >= 45. **The indexer's selection is exact at a rejecting context (R72, 512 of 512) and its top-k kernel is exact against that selection since R84 (0 of 512 at zero tolerance, for one launch)** |
-| P4 (2 wk) | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; the ctx-vs-arena knob | **Qwen4 at 262144 ctx >= 110 tok/s** and Qwen3.8 >= 35; KV per step <= 25 MB; 1M >= 90 tok/s with the KV tiered |
+| P3 (2 wk) | the `qwen4exp` half: **GDN step (R54)**, **QSA indexer (R55)**, **PLE read (R56)** -- all three written, and the engram insert `build_ple` composed (R66/R69); NemoChonk replaces Qwen3.8 as the other-model port target (no gate yet) | **Qwen4 8K >= 110 tok/s**, KL < 0.01; NemoChonk port gate TBD. **The indexer's selection is exact at a rejecting context (R72, 512 of 512) and its top-k kernel is exact against that selection since R84 (0 of 512 at zero tolerance, for one launch)** |
+| P4 (2 wk) | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; the ctx-vs-arena knob; R154 host KV + hot cache + mirror | **Qwen4 at 262144 ctx >= 110 tok/s** and NemoChonk port TBD; KV per step <= 25 MB; 1M >= 90 tok/s with the KV tiered.  R154 batch 4 aggregate 114.1 tok/s / batch 2 fox 106.8 tok/s at 262144; single 62.3 tok/s (compute-limited) |
 | P5 (2 wk) | launch-light graph, fused router/norm/residual, int8 MMQ prefill | residual (non-weight time) <= 7 ms; prefill >= 500 tok/s at 32K. **`mmq_q8_tile` does not exist yet and every number in `MEASUREMENTS.md` is decode-shaped, so this phase starts from a kernel plus a harness that can measure prefill at all** |
-| P6 (2 wk) | batched decode B=4, MTP draft/verify | >= 95 tok/s aggregate at 256K, MTP >= 1.6x on code, no KL regression |
+| P6 (2 wk) | batched decode B=4, MTP draft/verify | >= 95 tok/s aggregate at 256K (**MET R154: 114.1 batch4, 106.8 fox**), MTP >= 1.6x on code (1.97x R149/R154), no KL regression; adaptive low-acceptance fallback added R154 |
 | P7 (2 wk) | soak + server: 8 h run, RSS/KV stability, OpenAI API, `serve.sh` integration | 8 h, 0 leaks, p99 stable, drop-in for port 8081 |
 
 12-14 weeks part time, ~8 full time, with P0-P4 being the real project and
@@ -610,7 +624,7 @@ prefill.  P6/P7 are unchanged and still gated behind the runner.
 | P1 | single-GPU runner: dense layers, embeddings, sampler, attention, GEMV; Qwen4 8K KL < 0.01 and >= 110 tok/s | **the correctness side is whole-model and its KL is measured: at ten tokens 1.30e-02 nats (1.87e-02 bits) with the exact argmax, at one token 1.5e-03 (R71)** -- so the gate is missed by 1.3x, and the error is the KV cell's rotated-q8 format (R65/R67), not a kernel; the cache is what has to change, and R68 shows the chain saturates (three links are no worse than two) so 40 layers do not compound it. **kernels done and composed** (`r6_layer`: 0.173-0.178 ms/layer at Mini's geometry (dropped, R52), **292 us at Qwen3.8's own geometry = 67.1 tok/s (R41-R43)** and **195.1-197.8 us at Qwen4-35B-A3B's = 108-113 tok/s on the packs that file ships, R52/R53**, on the shipped expert packs after R38's rows-per-wave change, every phase against a CPU reference); **load path done** (R32/R33: mmap, every dense format decoded and diffed against llama.cpp's decoders on real rows, 18.0% read in place, 4.12 GB dequantised+packed in 1.4-1.9 s on 16 threads); **every row length runnable** (R34/R37: the 1.19 GB of K=6144/K=10240 rows at 602-632 and 372-382 GB/s, one launch, 3.1 ms/token); **KV write done and measured in place** (R35 byte-exact and round-tripped against CPU attention; R48: 3.4 us/cell with 16-byte stores, 5.1 us for 48 cells batched, in the layer's phase table and graph -- 1.8-1.9% of the Mini token, 0.29% of Qwen's); **tokenizer done** (R36: 28/28 prompts identical to llama.cpp's ids, 5.5-5.7 MB/s); **both layer classes agree with a reference forward** (R58-R61: `bench/r26_forward.hip` computes layer 0 of the real shard end to end -- attention path, both mixer passes, the router, 8 of 256 routed experts on the shipped IQ3_S/Q4_K blocks, the shared expert and the residual it hands on -- from its own bytes and compares 18 rungs / 68 values against llama.cpp's own tensor dump of the same token in 0.38 s; all 68 pass, the delta rule's returned state, the PLE gather, both grouped RMSNorms and the router's sigmoid bit-identical, the whole chained ffn mixer at 8.5e-08, and the one large number -- 0.5% on the routed experts -- the Q8_0-vs-Q8_K activation difference, i.e. the KL gate's floor rather than a kernel defect; and R61 adds the **attention layer class** -- block 3's q/k/v, the per-head RMSNorm with a broadcast gamma, the **partial NEOX rope** (a new kernel, and checked at position 1 because at position 0 the rotation is the identity), the indexer's projections, the output gate and the out projection, against a second dump with a ten-token prompt; R62 then composes the two: the last token's attention over the ten cells the **engine's own KV writer** produced, 3.6e-07 against a host decode of those bytes and 8.2e-03 against the reference, whose cache is q8_0 *and* Hadamard-rotated -- a quantisation floor, not a kernel one; R63 then closes the last composition gap a single-token dump cannot show: **ten tokens through the recurrent path with the conv window and the delta-rule state carried**, at 1e-06 on the chained arm's every position, the window bit-exact, plus a control arm that zeroes the window and is 4.79 off; 24 rungs, 227 checks, 0.70 s). R64 then composes a *layer*: rung 25 feeds the token embedding in and reads `l_last` out through 28 launches and five host ops with no dumped intermediate -- 4.8e-07 on `hc_mixed`, 6.6e-07 on the whole GDN block, the router's own top-8 exact, `ffn_out` 4.1e-03 and `l_last` **4.5e-03**, which is the per-layer composition error and the number the KL gate starts from (it is the expert packs' Q8_K-vs-Q8_0 floor, not a kernel); 25 rungs, 234 checks, 0.66 s.  R65 then does the same for the attention class: rung 26 runs block 3's attention path from `l_last-2` to `hc_combine-3` (ten tokens in order, each attended over the cells the engine's own writer had written -- the cell order is the mask), 2.4e-07 on the mixer, 8.9e-08 on the gate, 1.4e-02 at `attn_pregate` (the reference's rotated cache) and 1.6e-03..1.0e-02 on the residual, and rung 27 runs block 3's **ffn half**, which no rung had ever executed (2.4e-07 isolated, the routing set exact 10/10, `ffn_out` 3.4e-03, `l_last` 2.1e-03; chained 2.7e-03..4.0e-03).  R66 then chains two: layer 1 on layer 0's own residual, which is also the first composition of the **engram insert** -- `build_ple` is not the gather R56 verified but `res + gated + conv_out` (two BF16 projections repacked Q8, three grouped norms, a per-stream signed-sqrt gate, a dilated depthwise conv), because layer 1 is the `ple.layers` layer.  The gate is 1.3e-04, the gated value 1.1e-03, `l_last-1` **1.8e-03 isolated and 4.3e-03 two layers deep** -- the composition error does not compound, which is the number a 40-layer KL < 0.01 needed.  R67 then crosses the layer classes: **block 3 -> block 4 across ten tokens with the conv window and the delta-rule state carried** (`gdn_layer` grew a caller-owned `GdnCarry`, so the state belongs to the stream, not the function): 3.4e-03..4.2e-02 on block 4's mixer, the routing set exact, **4.5e-03..1.9e-02 on `l_last-4`** -- block 3's own residual is 4.0e-03 (its rotated 8-bit cache) and the recurrent layer multiplies it by ~5x through its norm, so a chain is as good as its worst layer times the next one's amplification, and the KL budget belongs to the KV format first.  R68 adds a third link (block 5 on block 4's own residual) and answers the question the whole P1 method rests on: **the error saturates rather than compounding** -- 4.3e-03 two recurrent layers, 1.9e-02 across the worst-cached attention block, **1.66e-02 with one more layer**.  The mechanism is `hc_norm` renormalising the residual at every layer boundary, so amplification happens only inside a layer (~3x, R64); 40 layers therefore do not cost 40 x 4.5e-03, and a KL budget is set by the KV cache's *format* (R65's 1.4e-02 at ten cells), not by chain length.  R69 carries the **engram's conv history** (4 taps x dilation 3, nine tokens of state) through layer 1 across ten tokens (3.0e-04 on the conv -- a wrong history would be ~1.0 off), closing the last per-stream state.  R70 closes the top of the graph: the **final mixer** (qwen4exp's output norm) at 7.8e-08 and the **LM head's 248320 logits** at 1.7e-02 (max abs 2.4e-01 on a 14.5 scale) **with the exact argmax and the exact ordered top-5**, so a KL budget is split evenly between the residual chain (1.7e-02, R68) and the head (1.7e-02), and neither alone can move a sampled token.  R71 then runs the **whole model**: forty blocks, ten tokens, embedding to logits, with the chain checked at `l_last-0`, -1, -3, -4 and -5 per token (2.0e-03..5.0e-02) and **KL 1.30e-02 nats (1.87e-02 bits) at the last position, argmax exact**; one token is 1.5e-03, so the growth is the KV cache's rotated q8 cell (R65) and nothing else, and **P1's 0.01 nats gate is missed by 1.3x from the cache format rather than from a kernel**.  Finding that cost one real bug (the file ships **IQ4_XS** gate|up for blk.24..39 and IQ3_S only for blk.0..23 -- NaN at exactly layer 24 -- so `moe_gate_up` now dispatches on the tensor's type and `iq.hpp` has an IQ4_XS union checked at 5.6e-09) and one harness trap (`launch_head_rmsnorm(x, w, out)` writes the batch's output into a 256-float gamma when the pair is swapped, which clobbers whatever the allocator put next: here the layer's residual, right after every other tensor had been verified).  R72 then puts the indexer at a **rejecting** context (3921 cells, 980 pools, 512 kept): the scan is 9.5e-07 against its CPU reference and **the exact selection is llama.cpp's 512 of 512** -- so PLAN R4's recall risk is not a model problem at this context, measured rather than assumed -- while the GPU top-k (`launch_qsa_topk`) gets 168 of 512 wrong, resolving a 1.1e-03 dense boundary bin by index order; that is the one kernel in the harness with a known disagreement, and P4's "top-k needs fusing" (R55) is now also "needs a third refinement round or an exact boundary pass".  Missing: the **runner itself** (scheduling, the sampler, prefill batching) and the prefill-throughput gate -- the correctness side is whole-model and its selection is context-verified |
 | P2 | MoE: router, grouped experts, 3-tier arena, planner; Qwen4 >= 100 tok/s, hit rate on its own trace | **kernels and formats complete** -- every pack either model ships has a kernel and a measured rate (R21-R30 for Qwen3.8's seven formats, **R52 for Qwen4's IQ3_S gate\|up at 245 GB/s and Q4_K down at 118 GB/s**); the tier is priced at 9.00 ms/token for Qwen3.8 (R26/R30) and its hit anchor is 0.868 (R31), while Qwen4's arena is 58% resident at 256k and has **no trace yet** (R52). Missing: the arena driven by these kernels inside a runner (the planner is a model, R14/R17/R26) |
 | P3 | the `qwen4exp` half: GDN step, QSA indexer + gather, PLE reader; Qwen4 >= 110 tok/s, KL < 0.01 | **complete:** at a rejecting context (3921 cells, 980 pools, 512 kept) the scan is 9.5e-07 and **the exact selection is llama.cpp's 512 of 512** (R72), and the kernel that produces it is exact too since R84 -- 0 of 512 at zero tolerance, one extra launch, the boundary bin ranked instead of taken in arrival order. **complete (R54-R57).** The GDN step (five kernels; 12.6 us/layer cold for a 2.10 MB state, verified to 4e-07 against llama.cpp's recurrence), the indexer (scan at 384-440 GB/s verified to 2.4e-07; top-k exact and 3x faster at 31-36 us a layer; **0.84 ms/token at 256K and 1.93 at 1M**), the PLE read (hash 1024/1024, gather bit-exact, 110-155 ns/token batched). **Every phase of a Qwen4 token now has a measured kernel and a cost** |
-| P4 | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; Qwen4 >= 110, Qwen3.8 >= 35 tok/s at 262144 | **mechanisms landed (R137-R152):** hybrid-residency chunked prefill at high ctx, exact session prefix-state cache (async snapshots, atomic RAM/disk spill, persistent disk index), shared-prefix reuse, mixed prefill+decode, continuous batching server, SSE/cancellation/chat API. **Still open:** 256K >=95 tok/s aggregate / >=110 single (R150: 128K prefill 93->614 tok/s, decode 44->55.9; 256K prefill 52->320, decode 31.2->43.5; batch2 short fox 35.2 tok/s aggregate; ctx 256K max-batch 4 starts 6 resident+8 spare, 1M max-batch 2 rejects cleanly), full 128K/256K-token prompt blocked by 16 GB arena/KV. Indexer recall exact at 3921 cells (R72/R84); accounting: Qwen4 KV ~2.85 GB at 256K, 22.3 MB/step. |
+| P4 | 256K serving: KV classes, block-LRU, chunked prefill, prefix cache; Qwen4 >= 110, NemoChonk port TBD at 262144 | **mechanisms landed (R137-R154):** hybrid-residency chunked prefill at high ctx, exact session prefix-state cache (async snapshots, atomic RAM/disk spill, persistent disk index), shared-prefix reuse, mixed prefill+decode, continuous batching server, SSE/cancellation/chat API, host-pinned KV + VRAM hot cache/mirror (R154). **R154:** 256K batch2 fox aggregate 106.8 tok/s and batch4 p1820 114.1 tok/s (>=95 aggregate MET); single 62.3 tok/s; full 234560-token prompt at ctx 262144 completed (365 tok/s); ctx 256K max-batch4+mtp4 and 1M max-batch2 now start. Still open: >=110 single (compute-limited) and NemoChonk port. Indexer recall exact at 3921 cells (R72/R84); accounting: Qwen4 KV ~2.85 GB at 256K, 22.3 MB/step. |
 | P5 | launch-light graph, fused router/norm/residual, MMQ prefill; residual <= 7 ms, prefill >= 500 tok/s | **prefill numeric gate met (R153):** 4K prompt **939 tok/s**, 29.3K prompt ctx 32768 **904 tok/s** at chunk 256/full residency (R138-R139 got there from 814-840; R150 kept 4K/30K intact). **Graph/fusion:** measured out of the critical path (R40/R46; 0% graph change, router ballot+fuse R39, norm+residual fusion R46/R47). **Still open:** dense tail / per-token remainder / GDN scan vs llama.cpp (PREFILL §3: LPR16 reassociates sums, K-split stream-K unpriced), and 256K hybrid throughput (P4/P6). |
 | P6 | batched decode B=4, MTP draft/verify; >= 95 tok/s aggregate, MTP >= 1.6x | **partly landed (R143-R150):** `--batch N --prefill-chunk P` shares dense/MoE projections (~950 tok/s aggregate prefill, ~156 tok/s aggregate decode on short prompts; `--serve --max-batch 4` continuous batching ~985 tok/s aggregate prefill / ~164 tok/s aggregate decode); exact `--mtp 2|4` block-40 self-speculative decode (fox 1.91x, code 1.67x; R147/R149 QSA-indexer rollback 1.93-2.06x) wired into `--batch`/`--serve` (R148) and QSA-active contexts (R149); hybrid prefill grouping + spare LRU (R150) raises 128K/256K prefill 6.2-6.6x. **Still open:** >=95 tok/s aggregate at 256K (R150 batch2 short fox 35.2 tok/s aggregate with 137 resident), MTP throughput on low-acceptance long prompts, batched multi-sequence verify / MTP cache snapshots as optional perf follow-ups. |
 | P7 | soak + server: 8 h, 0 leaks, OpenAI API, serve.sh | **server surface landed (R141/R144/R145/R150-R152):** persistent in-process HTTP server `/health`, `/stats`, `/completion`, `/v1/completions`, `/v1/chat/completions`, `/v1/models`, continuous batching, exact bounded session cache with persistent disk metadata, SSE streaming + cancellation, structured OpenAI errors, n_predict ctx clamp. 30 s 3-client mixed soak: 213 requests, 0 errors, stable fds, +46 MB bounded cache. **Still open:** 8 h leak/RSS soak + p99 latency measurements, `serve.sh` drop-in integration/auth. |
@@ -679,9 +693,10 @@ which ~8 ms is host wall clock with the GPU idle, and the device-arm token is 21
   measurable for weight streaming.
 * **RAM 62 -> 128 GB** — removes the SSD from the miss path and allows both
   models to be warm at once. Cheaper than a GPU, helps the planner immediately.
-* **Qwen3.8-Flash-Next at Q8 weights (188 GB)** — needs 6x MI50 across 3 boards
-  or a different machine. Explicitly out of scope; IQ3_XXS plus int8-dot kernels
-  is the right answer on this hardware.
+* **NemoChonk-Nano-95B-A7B-Preview (49.72 GiB UD-Q4_K_XL / 63.33 GB native
+  BF16+MXFP4)** — replaces the former Qwen3.8 scale note; still needs
+  host/SSD expert streaming or multi-GPU (6x MI50 class) and is not a single-16-GB
+  target.  A gfx906 port needs MXFP4/Q4_K kernels and DSA/GDP state support.
 * A faster SSD only helps after RAM is exhausted, so it is last.
 
 ## 7. What to do next (rewritten 2026-12-07, after R72)
@@ -1198,7 +1213,49 @@ decode 60/55.9/43.5 tok/s at ctx 4K/128K/256K; cached session extension 3.957 ->
    - Keep regression gates pairwise (same session), no reduction-order changes in
      verified paths, and record rejected experiments in `MEASUREMENTS.md`.
 6. **Model coverage / cleanup.**
-   - Qwen3.8-Flash-Next is still a target in this plan but untested by the latest
-     runner/server path; re-baseline before claiming it.
+   - **NemoChonk-Nano-95B-A7B-Preview replaces Qwen3.8** as the
+     other-model target (95.2B total / 6.7B active, `nemochonk`, 40 fused blocks,
+     49.505 GB tensor data, 512 experts top-10, Tekken
+     262144 vocab); it is not implemented here yet (needs a new port, not a
+     re-baseline of qwen4exp).
    - Keep `PREFILL.md`/README current with each rung; old `/tmp/ref*.bin` chunk
      refs must be regenerated from the current binary before reuse.
+
+## 9. Status after R154 and what is left (2026-12-20)
+
+**R154 closed the long-context KV/arena and low-acceptance MTP gaps.**  Items 1, 2, 3
+and 5 from §8 were worked; item 4's 8 h soak and NemoChonk port remain.
+
+1. **MTP completion (P6) — follow-ups worked.**  Added adaptive low-acceptance
+   decoding: draft depth 4 -> 2 after the first `kept <= 1` round and speculation
+   off after the second (single/batch use `mtp_quiet`, server routes the job back
+   to batched non-MTP decode).  Random p4080 ctx4096 recovered 35.9 -> **59.0 tok/s**
+   (non-MTP 61.9); repetitive prompt stays **121.8 vs 61.8 tok/s (1.97x)**; all
+   exact.  Batched multi-sequence verify and cached block-40 KV snapshots remain
+   optional and unimplemented.
+2. **Long-context / 256K serving (P4/P6) — met at aggregate, prompt unblocked.**
+   Host-pinned KV at ctx >= 131072 + direct-mapped hot selected-block cache
+   (85.8% repeat) + VRAM mirror of cells < 2048 + 256 MB host-KV headroom /
+   `pre_n > 128` slice reserve.  Host-KV vs VRAM-KV logits are byte-identical
+   (ctx 4096 md5 `74bb44c9…`; ctx 262144 p4080 md5 `bc06ffdf…`).  256K: batch2
+   short fox **106.8 tok/s aggregate** (was 35.2), batch4 p1820 **114.1 tok/s
+   aggregate** (prefill 710 tok/s agg; was 35.2/210); p4080 **627 tok/s** prefill,
+   62.3 decode; 234560-token prompt completed in 643.4 s = **365 tok/s**.
+   `--serve --ctx 262144 --max-batch 4 --mtp 4` (229+8) and
+   `--ctx 1048576 --max-batch 2` (236+8) now start.  Single-stream >=110 at 256K
+   is still open and is compute-floor limited (~62 tok/s at 4K too).
+3. **Cache/serving determinism — documented/checked.**  Lone vs two concurrent
+   server requests matched output text on p1820/p4080; snapshot restore replays
+   stored state, not recomputed arithmetic, and mixed-schedule logits are not
+   promised bit-identical (caveat documented in README/MEASUREMENTS).
+4. **Server productization (P7) — API landed; 8 h soak still open.**
+5. **Remaining performance (P2/P5) — P5 gate met, dense tail untouched.**
+   R153's 939 tok/s at 4K and 904 at 29.3K remain; R154 raises long-context
+   prefill to 627 tok/s (p4080 ctx 256K).  Dense-tail / K-split stream-K remains
+   unpriced; no reduction-order changes were made in verified paths.
+6. **Model coverage.**  The earlier Qwen3.8 scale target is replaced by **Mistral 5
+   NemoChonk-Nano-95B-A7B-Preview** as the other-model port target (`nemochonk`,
+   95.2B total / 6.7B active, 40 fused blocks, 512 experts top-10, local
+   UD-Q4_K_XL 49.72 GiB / 49.505 GB tensor data, Tekken 262144 vocab).  It is a
+   separate architecture (GDP/DSA/latent-shortcut MoE, MXFP4/Q4_K) and is not
+   implemented in this qwen4exp runner yet.
