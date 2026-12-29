@@ -1413,6 +1413,30 @@ inline void launch_moe_setup(const float * logits, const int2 * assign, const in
 // `k_moe_setup` (256 threads) are consecutive and both one block a token; keeping wave 0 on the top-k
 // and all 256 threads on the setup (same thread/reduction mapping as the two separate kernels) removes
 // 40 launches a token with identical arithmetic and assignment tables.
+// R160: warp-shuffle bitonic sort for the router's 256 sigmoid keys.  Each of the four wave64s
+// sorts its 64 keys with shfl_xor (no shared traffic), publishes its top 16 into `cand`, and wave 0
+// sorts the 64 candidates the same way.  The top-16 from each wave contains the global top-16, so
+// this is exact for k <= 16; k > 16 falls back to the shared-memory sort above.
+__device__ inline unsigned long long shfl_xor64(unsigned long long v, int mask) {
+    unsigned lo = (unsigned)(v & 0xffffffffu), hi = (unsigned)(v >> 32);
+    lo = __shfl_xor(lo, mask);
+    hi = __shfl_xor(hi, mask);
+    return ((unsigned long long)hi << 32) | lo;
+}
+__device__ inline void bitonic64(unsigned long long &key, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 64; size <<= 1) {
+        const bool desc = ((lane & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned long long o = shfl_xor64(key, stride);
+            const bool lower = ((lane & stride) == 0);
+            const bool take_max = (desc == lower);
+            key = take_max ? (key > o ? key : o) : (key < o ? key : o);
+        }
+    }
+}
+
 template <int PER, bool BALLOT>
 __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __restrict__ assign,
                                     float * __restrict__ rweight, const int * __restrict__ slot_of,
@@ -1422,36 +1446,50 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
     double * red = smoe;
     double * pe = smoe + blockDim.x;
     const int i = threadIdx.x;
-    // R159: all 256 threads sort the 256 keys bitonically in shared memory (36 compare-exchange
-    // barriers, ~7.8 us) instead of one wave doing 8 serial max+ballot rounds (~13.0 us).  The key is
-    // the sigmoid score bits and ~index, the same total order as router_topk_body (score desc, lowest
-    // index on a tie); padding for nexp < 256 has key 0, below every valid sigmoid key.
+    // R159: sort the 256 keys bitonically instead of one wave doing 8 serial max+ballot rounds.
+    // R160: do the two sorts with shfl_xor in registers (5.3 us vs 9.9 us in shared memory).
     __shared__ unsigned long long sk[256];
+    __shared__ unsigned long long cand[64];
     {
         unsigned long long key = 0;
         if (i < nexp) {
             const float sc = 1.f / (1.f + __expf(-logits[i]));
             key = ((unsigned long long)__float_as_uint(sc) << 32) | (unsigned)(~i);
         }
-        sk[i] = key;
-        __syncthreads();
-        for (int kk = 2; kk <= 256; kk <<= 1) {
-            for (int j = kk >> 1; j > 0; j >>= 1) {
-                if (j >= WAVE) __syncthreads();
-                const int ixj = i ^ j;
-                if (ixj > i && ixj < 256) {
-                    const bool desc = (i & kk) == 0;
-                    const unsigned long long a = sk[i], b = sk[ixj];
-                    if ((a > b) != desc) { sk[i] = b; sk[ixj] = a; }
+        if (k <= 16) {
+            const int lane = i & 63;
+            const int wave = i >> 6;
+            bitonic64(key, lane);
+            if (lane < 16) cand[wave * 16 + lane] = key;
+            __syncthreads();
+            if (wave == 0) {
+                unsigned long long kk = cand[lane];
+                bitonic64(kk, lane);
+                if (lane < k) {
+                    assign[lane] = make_int2((int)(~(unsigned)(kk & 0xffffffffu)), 0);
+                    rweight[lane] = __uint_as_float((unsigned)(kk >> 32));
                 }
-                if (j >= WAVE) __syncthreads();
-                else __syncwarp();
             }
-        }
-        if (i < k) {
-            const unsigned long long k2 = sk[i];
-            assign[i] = make_int2((int)(~(unsigned)(k2 & 0xffffffffu)), 0);
-            rweight[i] = __uint_as_float((unsigned)(k2 >> 32));
+        } else {
+            sk[i] = key;
+            __syncthreads();
+            for (int kk = 2; kk <= 256; kk <<= 1) {
+                for (int j = kk >> 1; j > 0; j >>= 1) {
+                    if (j >= WAVE) __syncthreads();
+                    const int ixj = i ^ j;
+                    if (ixj > i && ixj < 256) {
+                        const bool desc = (i & kk) == 0;
+                        const unsigned long long a = sk[i], b = sk[ixj];
+                        if ((a > b) != desc) { sk[i] = b; sk[ixj] = a; }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (i < k) {
+                const unsigned long long k2 = sk[i];
+                assign[i] = make_int2((int)(~(unsigned)(k2 & 0xffffffffu)), 0);
+                rweight[i] = __uint_as_float((unsigned)(k2 >> 32));
+            }
         }
     }
     __threadfence_block();

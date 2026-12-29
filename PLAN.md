@@ -1320,12 +1320,36 @@ measurement is now done.**
    p99 latency (skipped); NemoChonk port (separate scope).
 
 
-## 12. Status after R159 and what is left (2026-12-29)
+## 12. Status after R160 and what is left (2026-12-29)
 
-**R159 is the single-stream decode-latency pass on top of R158; it raises 4K decode ~24% and the
-236K decode ~20%, but the 110 tok/s gate remains open.**
+**R160 is the second single-stream decode-latency pass on top of R159; it raises 4K decode to
+~86-87 tok/s (median ~11.2-11.3 ms) and the 110 tok/s gate remains open.**
 
-1. **Decode latency (R159, p2100 ctx4096 chunk64 state-load, 32 tokens):** baseline R158 **66.5
+**R159 history (kept for the step-by-step record):** R159 was the first decode-latency pass on top
+of R158; it raised 4K decode ~24% and 236K decode ~20%.
+
+1. **Decode latency (R160, p2100 ctx4096 chunk64 state-load, 32 tokens):** R159 same-command baseline
+   **81.2-82.4 tok/s** (median ~12.0 ms) -> final tree **86-87 tok/s** (median **~11.2-11.3 ms**);
+   p3155 chunk prefill 772/871/939 tok/s at 64/128/256; p3664 ctx8192 chunk256 prefill 942 tok/s.
+   Changes: router warp-shuffle bitonic top-k (`shfl_xor64`/`bitonic64`, 11.90 vs 16.45 us
+   microbench); flattened active-block ranges (`GemvJobs.boff[]`) for multi-job deep GEMV plus
+   exact small-M deep grids with 360-block cap; fused `k_hc_up_pre_quant` (up GEMV + pre-quant,
+   pack-output tail, 64x512); single-token attention micro-fusions (`qg+qnorm+rope`,
+   `hadamard+gate_quant`, `hadamard64_pair`); QSA single-block top-k for `n_pool <= 2048`
+   (identical set/order); `k_hc_down_tail_quant` 52x320 grid (260 rows exact); full
+   `__syncthreads()` in shared-memory sort stages after a chunk-logit catch of the missing
+   cross-wave barrier in shared-memory sorts.  Rejected: hc norm/post grid32, grid-cap-only change, shared-stream
+   overlap, IQ3_S gate+up pair (77.3 tok/s), hc_up 256/1024 threads, register shuffle sort.
+   Still below 110 tok/s; remaining budget is dense GEMV/attention/GDN compute.
+2. **Long-context 256K (R160):** 236,625-token prompt at ctx 262144 chunk 256 host-KV tier:
+   prefill **498.710 s = 474 tok/s** (R159 482 tok/s, within run drift), decode 16 tokens
+   **79.5 tok/s** (median **12.31 ms/token**, p90 13.92, min 12.13, max 13.98; R159 77.1 /
+   12.95; R158 64.5 / 15.52).  Stages: gdn 0.2, attn 0.4, ffn mixer 0.3, routed 1.1-1.2, head
+   9.5-9.6, router 0.2, in-spans 11.7-11.9 ms.  Generated text matches R159.
+3. **R159 history:** baseline R158 **66.5 tok/s** (median 14.76 ms/token) -> **~82-83 tok/s**
+   (median **~12.0 ms/token**); long 236K decode **77.1 tok/s** (median 12.95 ms/token, prefill
+   491.285 s = 482 tok/s); details in MEASUREMENTS.md R159/R160.  R159's numbered details follow:
+   1. **Decode latency (R159):** baseline R158 **66.5
    tok/s** (median 14.76 ms/token) -> **~82-83 tok/s** (median **~12.0 ms/token**).  Changes:
    attention `k_attn_split4g_q8_nt_sel` single-token grid 256 blocks + 8-cell prefetch; router
    `k_router_topk_setup` 256-key shared-memory bitonic sort with wave-local `__syncwarp()` stages and

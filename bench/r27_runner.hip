@@ -2277,6 +2277,71 @@ static inline void launch_hc_pre_quant(const float * x, const float * gate, floa
     k_hc_pre_quant<<<dim3(16, ntok), 128, 0, s>>>(x, gate, mixed, n_embd, scale, qs, d, n_embd / QK8_0);
 }
 
+// R160: fused hc_up (8192 x 256 Q8, nblk 8) + hc_pre_quant.  64 blocks, one per mixed Q8 block
+// (32 mixed values = 4 streams x 32 rows of the up projection).  Each block first computes its 128
+// up-projection rows with the exact narrow<LPR=16> lane layout and dot8_ilp4 + lpr_sum order, keeps
+// them in shared `gate_s`, then does the 32 hc_pre sigmoid sums and the Q8 pack.  The packed mixed row
+// goes to a non-overlapping tail of the activation buffer (qs + 4096 / d + 64) so all blocks can read
+// the lo pack at offset 0 without a barrier.
+__global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half * __restrict__ Wd,
+                                  const int8_t * __restrict__ Aq, const __half * __restrict__ Ad,
+                                  const float * __restrict__ xn, float * __restrict__ mixed,
+                                  int n_embd, float scale, int8_t * __restrict__ qs,
+                                  __half * __restrict__ d, int nblk) {
+    __shared__ float gate_s[128];
+    const int tid = (int)threadIdx.x;
+    const int base = (int)blockIdx.x * 32;
+    const int grp = tid >> 4, me = tid & 15;
+    const bool ok = me < nblk;
+    int4 a0 = make_int4(0, 0, 0, 0), a1 = a0;
+    float as = 0.f;
+    if (ok) {
+        const int4 * ap = reinterpret_cast<const int4 *>(Aq) + 2 * me;
+        a0 = ap[0]; a1 = ap[1];
+        as = __half2float(Ad[me]);
+    }
+    const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int rid = q * 32 + grp;
+        const int row = (rid >> 5) * n_embd + base + (rid & 31);
+        float acc = 0.f;
+        if (ok) {
+            const int4 * wp = reinterpret_cast<const int4 *>(Wq + (size_t)row * nblk * 32);
+            const int4 w0 = wp[me], w1 = wp[nblk + me];
+            const int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            const float wscale = __half2float(Wd[(size_t)row * nblk + me]);
+            acc = wscale * as * (float)dot8_ilp4(w, a);
+        }
+        const float v = lpr_sum<16>(acc);
+        if (me == 0) gate_s[rid] = v;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int i = base + tid;
+        const float v0 = xn[i] / (1.f + __expf(-gate_s[tid]));
+        const float v1 = xn[n_embd + i] / (1.f + __expf(-gate_s[32 + tid]));
+        const float v2 = xn[2 * n_embd + i] / (1.f + __expf(-gate_s[64 + tid]));
+        const float v3 = xn[3 * n_embd + i] / (1.f + __expf(-gate_s[96 + tid]));
+        const float v = scale * ((v0 + v1) + (v2 + v3));
+        mixed[i] = v;
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        const float dd = amax / 127.f;
+        const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+        const int blk = (int)blockIdx.x;
+        qs[(size_t)blk * QK8_0 + tid] = (int8_t)lrintf(v * rcp);
+        if (tid == 0) d[blk] = __float2half(dd);
+    }
+}
+static inline void launch_hc_up_pre_quant(const DT & W, const int8_t * Aq, const __half * Ad,
+                                          const float * xn, float * mixed, int n_embd, float scale,
+                                          int8_t * qs, __half * d, hipStream_t s) {
+    k_hc_up_pre_quant<<<64, 512, 0, s>>>(W.q, W.d, Aq, Ad, xn, mixed, n_embd, scale, qs, d,
+                                         W.nblk);
+}
+
 // R158: fused hc_tail + Q8 quantiser for `loh` (256 values, 8 blocks).  One 256-thread block a token:
 // 256 lo values in parallel, then 4 wave64s x two 32-value blocks = 8 blocks (half-wave max xor16..1).
 __global__ void k_hc_tail_quant(const float * __restrict__ raw, float * __restrict__ lo,
@@ -2345,7 +2410,8 @@ __global__ void k_hc_down_tail_quant(const int8_t * __restrict__ Wq, const __hal
         s_d[tid] = __half2float(Ad[tid]);
     }
     __syncthreads();
-    const int row = (int)blockIdx.x * 4 + wave;
+    const int nwave = (int)(blockDim.x / WAVE);
+    const int row = (int)blockIdx.x * nwave + wave;
     if (row < rows) {
         const int8_t * wrow = Wq + (size_t)row * (size_t)nblk * QK8_0;
         const __half * drow = Wd + (size_t)row * (size_t)nblk;
@@ -2408,7 +2474,9 @@ __global__ void k_hc_down_tail_quant(const int8_t * __restrict__ Wq, const __hal
 static inline void launch_hc_down_tail_quant(const DT & W, const int8_t * Aq, const __half * Ad,
                                              float * raw, float * lo, float * inj, int8_t * qs,
                                              __half * d, int * ctr, hipStream_t s) {
-    k_hc_down_tail_quant<<<65, 256, 0, s>>>(W.q, W.d, Aq, Ad, raw, lo, inj, qs, d, ctr, W.rows,
+    // R160: 52 blocks x 5 waves = 260 rows exactly, at most one block a CU (was 65 blocks x 4 waves,
+    // leaving 5 CUs to run a second block serially).
+    k_hc_down_tail_quant<<<52, 320, 0, s>>>(W.q, W.d, Aq, Ad, raw, lo, inj, qs, d, ctr, W.rows,
                                             W.nblk);
 }
 
@@ -3031,7 +3099,8 @@ static void hybrid_gather(Block & b, hipStream_t s) {
 static void ffn_moe_device(Block & b, hipStream_t s, const float * shared = nullptr,
                            const float * coef = nullptr, const float * residual = nullptr,
                            const float * inject = nullptr, float * xout = nullptr,
-                           bool setup_done = false) {
+                           bool setup_done = false, const int8_t * mixed_q = nullptr,
+                           const __half * mixed_d = nullptr) {
     const int DN = FF / QK8_0;                    // the routed experts' down-projection blocks
     if (!g_dev_ffn_ok) hybrid_gather(b, s);                    // R102: only the misses are uploaded
     if (!setup_done)
@@ -3041,9 +3110,11 @@ static void ffn_moe_device(Block & b, hipStream_t s, const float * shared = null
         k_sort_dbg<<<1, 256, 0, s>>>(g_d_as_a, KTOP * g_nb);
         k_sort_dbg<<<1, 256, 0, s>>>(g_d_as_b, KTOP * g_nb);
     }
-    moe_union(b.ex_gate.type, arena_g[(size_t)b.il].w, g_aq, g_ad, g_egate, g_d_as_a, FF,
+    const int8_t * mq = mixed_q ? mixed_q : g_aq;
+    const __half * md = mixed_d ? mixed_d : g_ad;
+    moe_union(b.ex_gate.type, arena_g[(size_t)b.il].w, mq, md, g_egate, g_d_as_a, FF,
               NEMBD / QK8_0, KTOP, s, g_ks, b.ex_gate.name.c_str());
-    moe_union(b.ex_up.type, arena_u[(size_t)b.il].w, g_aq, g_ad, g_eup, g_d_as_a, FF,
+    moe_union(b.ex_up.type, arena_u[(size_t)b.il].w, mq, md, g_eup, g_d_as_a, FF,
               NEMBD / QK8_0, KTOP, s, g_ks, b.ex_up.name.c_str());
     launch_moe_swiglu_quant(g_egate, g_eup, g_daq, g_dad, KTOP, DN, s);
     moe_union(b.ex_down.type, arena_d[(size_t)b.il].w, g_daq, g_dad, g_edown, g_d_as_b, NEMBD, DN,
@@ -3092,8 +3163,16 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
             pack_dev(g_loh, 256, 0, s);
         }
     }
-    gemv_dev(b.hc_ffn_up, g_aq, g_ad, g_gate, s);
-    launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
+    const int8_t * aqm = g_aq;
+    const __half * adm = g_ad;
+    if (g_nb == 1 && g_device_mixer && b.hc_ffn_up.rows == DIM && b.hc_ffn_up.nblk == 8) {
+        launch_hc_up_pre_quant(b.hc_ffn_up, g_aq, g_ad, g_xn, g_mixed, NEMBD, 0.25f,
+                               g_aq + 4096, g_ad + 64, s);
+        aqm = g_aq + 4096; adm = g_ad + 64;
+    } else {
+        gemv_dev(b.hc_ffn_up, g_aq, g_ad, g_gate, s);
+        launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
+    }
     // The router: 256 logits on the device, the ballot top-k on the device (R39).
     //
     // `--router-f32` runs it the way llama.cpp does for an F32 weight -- F32 weights, unquantised
@@ -3111,11 +3190,11 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
     if (!r32) {
         const DT * wj[4] = {&b.router, &b.sh_gate, &b.sh_up, &b.sh_coef};
         float * oj[4] = {g_logits, g_sh3, g_sh3 + FF, g_sh3 + 2 * FF};
-        gemv_multi1<4>(wj, g_aq, g_ad, oj, s);
+        gemv_multi1<4>(wj, aqm, adm, oj, s);
     } else {
         const DT * wj[3] = {&b.sh_gate, &b.sh_up, &b.sh_coef};
         float * oj[3] = {g_sh3, g_sh3 + FF, g_sh3 + 2 * FF};
-        gemv_multi1<3>(wj, g_aq, g_ad, oj, s);
+        gemv_multi1<3>(wj, aqm, adm, oj, s);
         launch_gemv_f32(b.router_f32, g_mixed, g_logits, b.router_rows, NEMBD, s);   // no round trip
     }
     const bool fused_topk_setup = dev_chain && g_dev_ffn_ok;
@@ -3136,10 +3215,12 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         if (g_dev_sh) {
             launch_moe_swiglu_quant(g_sh3, g_sh3 + FF, g_aq2, g_ad2, 1, FF / QK8_0, s);
             gemv_dev(b.sh_down, g_aq2, g_ad2, g_she, s);
-            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, g_xout, fused_topk_setup);
+            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, g_xout, fused_topk_setup,
+                           aqm, adm);
             post_fused = true;
         } else {
-            ffn_moe_device(b, s, nullptr, nullptr, nullptr, nullptr, nullptr, fused_topk_setup);
+            ffn_moe_device(b, s, nullptr, nullptr, nullptr, nullptr, nullptr, fused_topk_setup,
+                           aqm, adm);
         }
         ph_end(3);
     }
@@ -3207,9 +3288,9 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         if (nres_r) {
             upv(as_g_re.data(), g_d_as_a, sizeof(int2) * (size_t)nres_r);
             upv(as_d_re.data(), g_d_as_b, sizeof(int2) * (size_t)nres_r);
-            moe_union(b.ex_gate.type, arena_g[(size_t)b.il].w, g_aq, g_ad, g_egate, g_d_as_a, FF,
+            moe_union(b.ex_gate.type, arena_g[(size_t)b.il].w, aqm, adm, g_egate, g_d_as_a, FF,
                       NEMBD / QK8_0, nres_r, s, g_ks, b.ex_gate.name.c_str());
-            moe_union(b.ex_up.type, arena_u[(size_t)b.il].w, g_aq, g_ad, g_eup, g_d_as_a, FF,
+            moe_union(b.ex_up.type, arena_u[(size_t)b.il].w, aqm, adm, g_eup, g_d_as_a, FF,
                       NEMBD / QK8_0, nres_r, s, g_ks, b.ex_up.name.c_str());
         }
         if (nmis_r) {
@@ -3218,9 +3299,9 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
             gather(b.ex_gate, who_m, g_stage_g);
             gather(b.ex_up, who_m, g_stage_u);
             upv(as_g_mi.data(), g_d_as_a, sizeof(int2) * (size_t)nmis_r);
-            moe_union(b.ex_gate.type, g_stage_g, g_aq, g_ad, g_egate + (size_t)nres_r * FF, g_d_as_a, FF,
+            moe_union(b.ex_gate.type, g_stage_g, aqm, adm, g_egate + (size_t)nres_r * FF, g_d_as_a, FF,
                       NEMBD / QK8_0, nmis_r, s, g_ks, b.ex_gate.name.c_str());
-            moe_union(b.ex_up.type, g_stage_u, g_aq, g_ad, g_eup + (size_t)nres_r * FF, g_d_as_a, FF,
+            moe_union(b.ex_up.type, g_stage_u, aqm, adm, g_eup + (size_t)nres_r * FF, g_d_as_a, FF,
                       NEMBD / QK8_0, nmis_r, s, g_ks, b.ex_up.name.c_str());
         }
         // The host only needs the gate|up rows for the host swiglu, a trace dump, or the swiglu check.  The
@@ -3661,6 +3742,115 @@ static inline void launch_attn_gate_quant(const float * pre, const float * gate,
     k_attn_gate_quant<<<dim3((n + 63) / 64, ntok), 64, 0, s>>>(pre, gate, out, qs, d, n, n / QK8_0);
 }
 
+// R160: fuse attn qg de-interleave + q head RMSNorm/rope (single-token path).  Same one-wave-per-head
+// layout and arithmetic as k_qg_split followed by k_head_rmsnorm_rope, with the gate half written to
+// attn_gate and the rotated q written to qnr; `qr` is not needed by the caller.
+template <int D>
+__global__ void k_attn_qg_qnorm_rope(const float * __restrict__ qg, const float * __restrict__ w,
+                                     float * __restrict__ out, float * __restrict__ gate,
+                                     int n_heads, int t, float freq_base, int n_dims, float eps) {
+    const int h = (int)blockIdx.x;
+    if (h >= n_heads) return;
+    const int lane = (int)threadIdx.x % WAVE;
+    constexpr int KK = D / WAVE;
+    const float * src0 = qg + (size_t)h * 2 * D;
+    const float * gsrc = src0 + D;
+    float * dst = out + (size_t)h * D;
+    float * gout = gate + (size_t)h * D;
+    float v[KK];
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const float xv = src0[lane + k * WAVE];
+        v[k] = xv;
+        s += xv * xv;
+        gout[lane + k * WAVE] = gsrc[lane + k * WAVE];
+    }
+    s = wave_sum(s, lane);
+    const float inv = rsqrtf(s / (float)D + eps);
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const int i = lane + k * WAVE;
+        v[k] = src0[i] * inv * w[i];
+    }
+    const float partner = __shfl_xor(v[0], 32);
+    const int half = n_dims / 2;
+    if (lane < half && n_dims == 64) {
+        const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+        float theta = (float)t;
+        for (int i = 0; i < lane; ++i) theta *= theta_scale;
+        const float c = cosf(theta), sn = sinf(theta);
+        const float x0 = v[0], x1 = partner;
+        dst[lane] = x0 * c - x1 * sn;
+        dst[lane + half] = x0 * sn + x1 * c;
+    }
+#pragma unroll
+    for (int k = 1; k < KK; ++k) dst[lane + k * WAVE] = v[k];
+}
+static inline void launch_attn_qg_qnorm_rope(const float * qg, const float * w, float * out,
+                                             float * gate, int n_heads, int D, int t,
+                                             float freq_base, int n_dims, float eps,
+                                             hipStream_t s) {
+    if (D == QD)
+        k_attn_qg_qnorm_rope<QD><<<n_heads, WAVE, 0, s>>>(qg, w, out, gate, n_heads, t,
+                                                         freq_base, n_dims, eps);
+    else
+        abort();
+}
+
+// R160: fuse the post-attention Hadamard64 with the output gate + Q8 pack.  Same block-per-64-values
+// grid and the exact k_hadamard64 butterfly, then k_attn_gate_quant's sigmoid product and half-wave
+// quantisation; writes `pre` in place as before.
+__global__ void k_attn_post_gate_quant(float * __restrict__ pre, const float * __restrict__ gate,
+                                       float * __restrict__ out, int8_t * __restrict__ qs,
+                                       __half * __restrict__ d, int n, int nblk) {
+    const int lane = (int)threadIdx.x;
+    const int bi = (int)blockIdx.x;
+    const size_t idx = (size_t)bi * 64 + lane;
+    float y = pre[idx];
+#pragma unroll
+    for (int s = 1; s < 64; s *= 2) {
+        const float o = __shfl_xor(y, s);
+        y = (lane & s) ? (o - y) : (y + o);
+    }
+    const float val = y * 0.125f;
+    pre[idx] = val;
+    const float v = val * (1.f / (1.f + __expf(-gate[idx])));
+    out[idx] = v;
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int blk = bi * 2 + half;
+    if (blk >= nblk) return;
+    qs[(size_t)blk * QK8_0 + el] = (int8_t)lrintf(v * rcp);
+    if (el == 0) d[blk] = __float2half(dd);
+}
+static inline void launch_attn_post_gate_quant(float * pre, const float * gate, float * out,
+                                               int8_t * qs, __half * d, int n, hipStream_t s) {
+    k_attn_post_gate_quant<<<n / 64, 64, 0, s>>>(pre, gate, out, qs, d, n, n / QK8_0);
+}
+
+// R160: two independent Hadamard64 buffers in one launch (k and v cell rotations).
+__global__ void k_hadamard64_pair(float * __restrict__ a, float * __restrict__ b, int nb) {
+    const int lane = (int)threadIdx.x;
+    const int bi = (int)blockIdx.x;
+    float * v = (bi < nb ? a : b) + (size_t)(bi < nb ? bi : bi - nb) * 64;
+    float y = v[lane];
+#pragma unroll
+    for (int s = 1; s < 64; s *= 2) {
+        const float o = __shfl_xor(y, s);
+        y = (lane & s) ? (o - y) : (y + o);
+    }
+    v[lane] = y * 0.125f;
+}
+static inline void launch_hadamard64_pair(float * a, float * b, int nb, hipStream_t s) {
+    k_hadamard64_pair<<<2 * nb, 64, 0, s>>>(a, b, nb);
+}
+
 // Hadamard64 + Q8 pack: the same wave64 butterfly, then the two 32-value blocks it produced are
 // quantised by the two half waves; the input is still written back in place exactly as before.
 __global__ void k_hadamard64_quant(float * __restrict__ x, int8_t * __restrict__ qs,
@@ -3816,13 +4006,21 @@ static std::vector<float> gdn_block(Block & b, State & S, const std::vector<floa
             pack_dev(g_loh, 256, 0, s);
         }
     }
-    gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
-    launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
+    const int8_t * aqm = g_aq;
+    const __half * adm = g_ad;
+    if (g_nb == 1 && g_device_mixer && b.hc_attn_up.rows == DIM && b.hc_attn_up.nblk == 8) {
+        launch_hc_up_pre_quant(b.hc_attn_up, g_aq, g_ad, g_xn, g_mixed, NEMBD, 0.25f,
+                               g_aq + 4096, g_ad + 64, s);
+        aqm = g_aq + 4096; adm = g_ad + 64;
+    } else {
+        gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
+        launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
+    }
     trace_cmp_dev("hc_mixed-0", g_mixed, NEMBD, trace_token, s);
     {
         const DT * wj[2] = {&b.qkvz, &b.beta_alpha};
         float * oj[2] = {g_qkvz, g_ba};
-        gemv_multi1<2>(wj, g_aq, g_ad, oj, s);
+        gemv_multi1<2>(wj, aqm, adm, oj, s);
     }
     // R104: the sync was unconditional and only the trace reads these rows on the host -- 30 blocks a token
     // paid ~10 us each for a comparison that is not compiled out of the path.
@@ -4075,26 +4273,32 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
             pack_dev(g_loh, 256, 0, s);
         }
     }
-    gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
-    launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
-    gemv_dev(b.wq, g_aq, g_ad, g_qg, s);            // 2 x G4: q and its gate, interleaved per head
+    const int8_t * aqm = g_aq;
+    const __half * adm = g_ad;
+    if (g_nb == 1 && g_device_mixer && b.hc_attn_up.rows == DIM && b.hc_attn_up.nblk == 8) {
+        launch_hc_up_pre_quant(b.hc_attn_up, g_aq, g_ad, g_xn, g_mixed, NEMBD, 0.25f,
+                               g_aq + 4096, g_ad + 64, s);
+        aqm = g_aq + 4096; adm = g_ad + 64;
+    } else {
+        gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
+        launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
+    }
+    gemv_dev(b.wq, aqm, adm, g_qg, s);            // 2 x G4: q and its gate, interleaved per head
     if (g_idx_on) {
         const DT * wj[4] = {&b.wk, &b.wv, &b.iq, &b.ik};
         float * oj[4] = {g_kf, g_vf, g_iq, g_ik};
-        gemv_multi1<4>(wj, g_aq, g_ad, oj, s);
+        gemv_multi1<4>(wj, aqm, adm, oj, s);
         launch_head_rmsnorm_rope(g_iq, b.iq_norm, g_iqn, 4, 128, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
         idx_update_one(b, S, g_ik, t, s);
     } else {
         const DT * wj[2] = {&b.wk, &b.wv};
         float * oj[2] = {g_kf, g_vf};
-        gemv_multi1<2>(wj, g_aq, g_ad, oj, s);
+        gemv_multi1<2>(wj, aqm, adm, oj, s);
     }
     // R104: the split is a kernel, not a 64 KB round trip -- no sync, no copy, no host loop
-    launch_qg_split(g_qg, g_qr, g_attn_gate, G4, QD, s);
-    launch_head_rmsnorm_rope(g_qr, b.q_norm, g_qnr, NQH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
+    launch_attn_qg_qnorm_rope(g_qg, b.q_norm, g_qnr, g_attn_gate, NQH, QD, t, ROPE_BASE, ROT, 1e-6f, s);
     launch_head_rmsnorm_rope(g_kf, b.k_norm, g_knr, NKVH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
-    launch_hadamard64(g_knr, NKVH * QD, s);          // the cell's rotation (R75/R76)
-    launch_hadamard64(g_vf, NKVH * QD, s);
+    launch_hadamard64_pair(g_knr, g_vf, (NKVH * QD) / 64, s);   // the cell's rotation (R75/R76)
     {   // the cell -- R104: one job by value, so no allocation, no upload and no sync around it
         kv_job job{g_knr, g_vf, S.kq, S.kd, S.vq, S.vd, t};
         launch_kv_write_job1(job, NKVH, QD, S.cap, s, 128);
@@ -4140,11 +4344,11 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
                 launch_attn_split4g_q8(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps,
                                        S.pacc, NQH, NKVH, t + 1, QNB, nsplit, s, S.cap);
         }
-        launch_hadamard64(g_pre, G4, s);             // back out of the rotated basis
     }
     // R116: the output gate is the q GEMV's second half, on the device, so the whole attention block is
     // issued on the stream with no round trip and no sync (it had one sync and five copies a token).
-    launch_attn_gate_quant(g_pre, g_attn_gate, g_gated, g_aq, g_ad, G4, 1, s);
+    // R160: back out of the rotated basis + output gate + Q8 pack, one launch.
+    launch_attn_post_gate_quant(g_pre, g_attn_gate, g_gated, g_aq, g_ad, G4, s);
     gemv_dev(b.wo, g_aq, g_ad, g_attn, s);           // hc_post reads g_attn on the same stream: no sync
     if (g_dev_res) return ffn_half(b, std::vector<float>(), topk_out, s, g_attn);
     launch_hc_post(g_attn, g_x, g_inj, g_cur, NEMBD, s);

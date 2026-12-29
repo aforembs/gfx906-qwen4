@@ -442,12 +442,156 @@ __global__ void k_qsa_sort512(int * __restrict__ top) {
     if (i < 512) top[i] = v[i];
 }
 
+// R160: single-block top-k for short contexts (n_pool <= 1024): max, two histogram rounds, split
+// emit, boundary-bin ranking and the ascending 512 sort in one launch, all state in shared memory.
+// The arithmetic and selection predicates are the same as k_qsa_max + two k_qsa_hist_thresh +
+// k_qsa_emit_split + k_qsa_rank_bin + k_qsa_sort512; the final sorted list is identical.
+__device__ inline void qsa_hist_round_sb(const float * __restrict__ score, int n_pool, int tid,
+                                         qsa_topk_state & st, int * sh, int round, int * out_above) {
+    if (tid < 256) sh[tid] = 0;
+    __syncthreads();
+    const float lo = st.lo, hi = st.top;
+    const float inv = 256.f / (hi > lo ? hi - lo : 1.f);
+    for (int b = tid; b < n_pool; b += 512) {
+        const float v = score[b];
+        if (v < lo || v >= hi) continue;
+        int bin = (int)((v - lo) * inv);
+        if (bin > 255) bin = 255;
+        if (bin < 0) bin = 0;
+        atomicAdd(&sh[bin], 1);
+    }
+    __syncthreads();
+    int * cur = sh;
+    int * alt = sh + 256;
+    if (tid < 256) alt[tid] = cur[tid];
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        int nv = 0;
+        if (tid < 256) {
+            const int v = (tid + off < 256) ? alt[tid + off] : 0;
+            nv = alt[tid] + v;
+        }
+        __syncthreads();
+        if (tid < 256) cur[tid] = nv;
+        __syncthreads();
+        int * t = cur; cur = alt; alt = t;
+    }
+    __shared__ int sbin, sabove;
+    if (tid < 256 && alt[tid] >= st.k && (tid == 255 || alt[tid + 1] < st.k)) {
+        sbin = tid;
+        sabove = (tid == 255) ? 0 : alt[tid + 1];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float w = (st.top - st.lo) / 256.f;
+        const int above = sabove, bin = sbin;
+        if (round == 1) {
+            st.lo = st.lo + bin * w;
+        } else {
+            st.n_above = above;
+            st.need = st.k - above;
+            const float thr2 = st.lo + bin * w;
+            st.lo = thr2;
+            st.hi = thr2 + w;
+            *out_above = above;
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void k_qsa_topk_single_block(const float * __restrict__ score, int n_pool, int n_top,
+                                        int * __restrict__ top) {
+    __shared__ qsa_topk_state st;
+    __shared__ int sh[512];
+    __shared__ unsigned long long sk[2048];
+    __shared__ int sc[2048];
+    __shared__ int stop[512];
+    __shared__ float sf[512];
+    __shared__ int sbin2, sabove2;
+    const int tid = (int)threadIdx.x;
+    float m = 0.f;
+    for (int b = tid; b < n_pool; b += 512) m = fmaxf(m, score[b]);
+    sf[tid] = m;
+    __syncthreads();
+    for (int step = 256; step > 0; step >>= 1) {
+        if (tid < step) sf[tid] = fmaxf(sf[tid], sf[tid + step]);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        st.top = __int_as_float(__float_as_int(sf[0]) + 1);
+        st.k = n_top;
+        st.lo = 0.f;
+        st.hi = 0.f;
+        st.n_above = 0;
+        st.need = 0;
+        st.cnt_a = 0;
+        st.cnt_b = 0;
+    }
+    __syncthreads();
+    int dummy = 0;
+    qsa_hist_round_sb(score, n_pool, tid, st, sh, 1, &dummy);
+    qsa_hist_round_sb(score, n_pool, tid, st, sh, 2, &dummy);
+    const float lo = st.lo, hi = st.hi;
+    for (int b = tid; b < n_pool; b += 512) {
+        const float v = score[b];
+        if (v >= hi) {
+            const int slot = atomicAdd(&st.cnt_a, 1);
+            if (slot < n_top) stop[slot] = b;
+        } else if (v >= lo) {
+            const int slot = atomicAdd(&st.cnt_b, 1);
+            if (slot < 2048) sc[slot] = b;
+        }
+    }
+    __syncthreads();
+    const int m2 = st.cnt_b;
+    for (int i = tid; i < m2; i += 512) {
+        const int c = sc[i];
+        sk[i] = ((unsigned long long)__float_as_uint(score[c]) << 32) | (unsigned)(~c);
+    }
+    __syncthreads();
+    const int base = st.n_above, need = st.need;
+    for (int i = tid; i < m2; i += 512) {
+        const unsigned long long mine = sk[i];
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        int j = 0;
+        for (; j + 3 < m2; j += 4) {
+            r0 += (sk[j + 0] > mine);
+            r1 += (sk[j + 1] > mine);
+            r2 += (sk[j + 2] > mine);
+            r3 += (sk[j + 3] > mine);
+        }
+        for (; j < m2; ++j) r0 += (sk[j] > mine);
+        const int rank = r0 + r1 + r2 + r3;
+        if (rank < need) stop[base + rank] = sc[i];
+    }
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = (tid & k) == 0;
+                if ((stop[tid] > stop[ixj]) == asc) {
+                    const int tmp = stop[tid];
+                    stop[tid] = stop[ixj];
+                    stop[ixj] = tmp;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    top[tid] = stop[tid];
+}
+
 // R155: the multi-block top-k for one token (all CUs, ~37 us at 256K pools) + ascending sort, vs the
 // single-block fused kernel (one CU, ~200 us at 256K pools).  The selected set and emitted order are
 // identical to `k_qsa_topk_fused`; prefill chunks (ntok > 1) keep the fused kernel because its one
 // block per token fills the card without extra launches.
 inline void launch_qsa_topk_sorted(const float * score, int n_pool, int n_top, int * top, int * scratch,
                                    hipStream_t s) {
+    if (n_pool <= 2048 && n_top == 512) {
+        k_qsa_topk_single_block<<<1, 512, 0, s>>>(score, n_pool, n_top, top);
+        return;
+    }
     launch_qsa_topk(score, n_pool, n_top, top, scratch, s);
     k_qsa_sort512<<<1, 512, 0, s>>>(top);
 }

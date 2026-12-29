@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R159);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R160);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R159)
+## Status (R160)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -28,13 +28,18 @@ not yet implemented in this qwen4exp runner.
   producer→Q8-pack fusions and QSA histogram/parallel suffix raise 4K p2100
   decode **66.5 -> ~82-83 tok/s** (median 14.76 -> ~12.0 ms/token) and the
   **236625-token prompt** at ctx 262144 now prefills in **491.3 s = 482 tok/s**
-  and decodes **77.1 tok/s** (median 12.95 ms/token); chunk 64/128/256 logits
-  remain bit-identical.
+  (R160: 498.7 s = 474 tok/s, drift) and decodes **77.1 tok/s** (R160: **79.5
+  tok/s**, median 12.31 ms/token); chunk 64/128/256 logits remain bit-identical.  R160 (decode pass 2: warp-shuffle router top-k, flat
+  multi-job deep-GEMV grids, fused HC up-GEMV+pre-quant, attention
+  micro-fusions, QSA single-block top-k for `n_pool <= 2048`, HC-down 52x320
+  grid) raises 4K p2100 decode **~81-82 -> ~85-87 tok/s** (median ~12.0 ->
+  ~11.2-11.3 ms/token), with chunk logits still bit-identical after fixing
+  shared sort barriers.
 - **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
   tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
-  direct-mapped hot cache of QSA-selected blocks.  **~77-83 tok/s** single-seq
-  at 4K-256K (R159 ~82-83 at 4K, 82.0 ctx 8192, 77.1 on the 236K prompt; R158
-  was 66.6/66.9/64.5; R154's pre-R156 236K number was 45.2), **114.1 tok/s
+  direct-mapped hot cache of QSA-selected blocks.  **~77-87 tok/s** single-seq
+  at 4K-256K (R160 ~85-87 at 4K, R159 82.0 ctx 8192 and R160 79.5 on the 236K prompt;
+  R158 was 66.6/66.9/64.5; R154's pre-R156 236K number was 45.2), **114.1 tok/s
   aggregate** batch 4 p1820 ctx 256K, **106.8 tok/s aggregate** batch 2 fox
   ctx 256K (was 35.2).  Host-KV
   and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x

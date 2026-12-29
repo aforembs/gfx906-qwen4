@@ -10111,3 +10111,120 @@ memset-only-`st->top` (broke `done[]`); 16-cell attention prefetch (81.8/12.14 v
   reduction) with **no end-to-end gain** on p3155 chunk 32 (599 -> 597 tok/s) and would break the
   chunk reference bit-identity gate; reverted.  Chunk 64/128/256 already route to the separate T64/T128
   tiles.  Decision: keep the shipped dispatch and no reduction-order change.
+
+## R160 — Decode latency pass 2: warp-shuffle router top-k, flat multi-job GEMV grids, HC up+GEMV pre-quant fusion, attention micro-fusions, QSA single-block top-k, HC down grid balance (2026-12-29)
+
+Baseline for this rung is the R159 binary `/tmp/r27_r159_pre_item2`; A/B runs use the standard p2100
+ctx4096 harness: `--ctx 4096 --prefill-chunk 64 --device-ffn --arena ... --no-gather --state-load
+/tmp/p2100.sav --prompt-file /tmp/p2100.txt --tokens 32 --temp 0 --profile`.  R159 same-command
+baseline **81.2-82.4 tok/s** (median ~11.9-12.0 ms); final R160 tree **86-87 tok/s**, median
+**~11.2-11.3 ms** (one run 86.9 tok/s, median 11.27 ms, p90 12.09-12.75, min 11.21-11.23; an
+earlier intermediate step measured 87.5/87.3 at median 11.21/11.18 before the QSA shared-sort barrier
+fix, which cost ~0.09 ms).  All arithmetic/reduction orders are preserved, except the QSA
+selection path was audited and repaired (below); every step kept `--verify` at argmax 198,
+max |dlogit| 1.152e+00, KL 5.937e-03.  p3155 chunk prefill remains 772/871/939 tok/s at
+64/128/256 (R159 769/871/935); p3664 ctx8192 chunk256 prefill 942 tok/s.
+
+**Router top-k (warp-shuffle bitonic, `kernels/layer.hip`).**
+- Added `shfl_xor64(unsigned long long, int)` (two 32-bit `__shfl_xor` halves) and
+  `bitonic64(unsigned long long &key, int lane)` (stages size 2..64, compare direction
+  `(desc == lower)`).  In `k_router_topk_setup`, when `k <= 16` each wave64 sorts its 64 keys in
+  registers, publishes `lane < 16` to `__shared__ unsigned long long cand[64]`, `__syncthreads()`,
+  and wave 0 sorts all 64 candidates with the same `bitonic64` and writes `assign[lane]` /
+  `rweight[lane]` for `lane < k`.  Exact for k <= 16 (all shipped k are 8); k > 16 falls back to the
+  shared-memory sort.  Microbench `/tmp/bench_rparts2`: full **11.90 us** (16.45 before), bitonly
+  9.89, setuponly 6.85, bit_shfl 5.34, `match=1`.
+- The fallback shared-memory sort and the QSA shared sorts now use `__syncthreads()` at **every**
+  stage; see the QSA correctness note below.
+
+**Multi-job deep GEMV grid flattening (`kernels/q8_gemv.hip`).**
+- `GemvJobs` gained `int boff[NJOB + 1]`: the launcher computes each job's active block count
+  `bxj = ceil(M[j] / rows_per_block)` clamped to `[1, cap]` with `cap = M[j] >= 1024 ? 360 : 240`,
+  accumulates `total_bx` (`boff[j+1]`), and launches `dim3(total_bx, NJOB)`.  The kernel finds its
+  job by scanning `boff`, sets `bx = boff[j+1] - boff[j]`, `lb = blockIdx.x - boff[j]`, keeps the
+  dead-block check `if (lb * nwave * RPW >= J.M[j]) return;` before LDS activation staging, and uses
+  `stride = bx * nwave * RPW`, `rbase = (lb * nwave + wave) * RPW + rsub`.  Jobs no longer pay for
+  the largest job's grid width; per-row wave mapping and arithmetic are unchanged.
+- `launch_gemv_soa_deep_rows` LPR==WAVE grid recomputed as
+  `need = ceil(M / (nwave * RPW * ROWS))` with the same `M >= 1024 ? 360 : 240` cap, instead of
+  `gemv_blocks(M, ROWS)` (which launched dead blocks for small M).  Microbench `/tmp/bench_grid`: deep
+  `2048x4096` grid240/360/512/768/1024 = 21.07/15.64/15.35/15.22/15.99 us (423 -> 581 GB/s),
+  `8192x2048` = 29.66/25.76/26.37/27.16/27.33, `8192x256` = 18.01/14.44/15.95/17.44/18.40, head
+  `248320x64` = 819.71/700.47/707.40/735.09/717.27 (659 -> 771 GB/s); `/tmp/bench_grid2`:
+  narrow `<1,16>` 8192x256 g120/240/360/512 = 6.00/4.88/4.80/5.59; grid cap 360 for M>=1024 had no
+  measurable end-to-end change (82.4 vs 82.9 in that step; kept because per-shape microbench wins).
+
+**Fused HC up-projection GEMV + pre-quant (`bench/r27_runner.hip`).**
+- New `k_hc_up_pre_quant` + `launch_hc_up_pre_quant(..., 64 blocks, 512 threads)`: one block per mixed
+  Q8 block (`base = blockIdx.x * 32`), 16 groups of 16 lanes, 4 rows per thread (`rid = q*32 + grp`,
+  `row = (rid >> 5)*n_embd + base + (rid & 31)`), `dot8_ilp4` + `lpr_sum<16>` into
+  `__shared__ float gate_s[128]`; `tid < 32` applies the four `xn / (1 + __expf(-gate))` sigmoids,
+  `scale * ((v0+v1)+(v2+v3))`, writes `mixed[i]` and the half-wave Q8 pack to the **non-overlapping
+  tail** `g_aq + 4096` / `g_ad + 64` (so blocks still reading the old pack are not overwritten).
+  Call sites: `ffn_half` (`ffn_moe_device` gained trailing `mixed_q/mixed_d` used for the
+  ex_gate/ex_up unions), `gdn_block`, `attn_block` (wq uses the tail, wk/wv/iq/ik `gemv_multi1<4>`,
+  wk/wv `gemv_multi1<2>`), gated on `g_nb == 1 && g_device_mixer && rows == DIM && nblk == 8`.
+  Result ~84.7-85.0 tok/s / 11.50 ms at that step.  Block 256 threads (82.5/83.4) and 1024 threads
+  (84.5/11.61) were worse than 512.
+
+**Attention single-token micro-fusions (`bench/r27_runner.hip`).**
+- `k_attn_qg_qnorm_rope<D>` + `launch_attn_qg_qnorm_rope` fuses `launch_qg_split` with the q-side
+  `head_rmsnorm_rope` (gate half to `g_attn_gate`, rotated q to `g_qnr`, `__shfl_xor(v[0], 32)`,
+  `n_dims == 64` fast path; aborts for D != QD).
+- `k_attn_post_gate_quant` + `launch_attn_post_gate_quant` fuses `launch_hadamard64` with
+  `launch_attn_gate_quant`; `k_hadamard64_pair` + `launch_hadamard64_pair(a, b, nb, s)`
+  (`<<<2*nb, 64>>>`) replaces the two cell rotations `g_knr`/`g_vf`.  These are wired only in the
+  single-token `attn_block` path (`launch_qg_split` remains in the batch path).
+
+**QSA single-block top-k (`include/gfx906-qwen4/qsa.hpp`).**
+- New `qsa_hist_round_sb` + `k_qsa_topk_single_block`: for `n_pool <= 2048 && n_top == 512` (limit
+  raised from 1024), one block of 512 threads does max (`sf[512]`), two shared 256-bin histogram
+  rounds with ping-pong first-pass suffix scans, split emit into shared `stop[512]`/`sc[2048]`,
+  boundary-bin ranking, and the in-shared 512-key bitonic sort (shared footprint: `sk[2048]`,
+  `sc[2048]`, `stop[512]`, `sf[512]`, `sh[512]`; 31,232 B LDS).  Selected set and sorted order are
+  identical to `launch_qsa_topk` + `k_qsa_sort512`; `k_qsa_sort512` is `<<<1,512>>>`.
+- **Correctness catch / rule:** the first version used `if (j >= WAVE) __syncthreads(); else
+  __syncwarp();` in the shared-memory sort stages.  It passed an isolated score microbench but broke
+  chunked-prefill logits (max diff 0.283864, 496,640 logits differing at chunk 64) because the
+  cross-wave stage (`j >= WAVE`) that follows wave-local stages read shared values written by other
+  waves without a full block barrier first (`__syncwarp()` only orders the current wave).  The sort
+  barrier pattern `if (j >= WAVE) __syncthreads(); else __syncwarp();` after each stage is therefore
+  unsafe when a `j < WAVE` stage precedes a `j >= WAVE` stage; `k_qsa_sort512`, the single-block sort
+  and the router fallback sort now use full `__syncthreads()` for every stage, which restores chunk
+  64/128/256 logits to bit-identical (`cmp` vs `/tmp/ref{64,128,256}.bin`).  A
+  register+`__shfl_xor` sort variant was measured neutral (87.4/87.4, median 11.25/11.23) and
+  reverted to the shared sort for simplicity.
+
+**HC down + tail grid balance (`bench/r27_runner.hip`).**
+- `k_hc_down_tail_quant` changed from `<<<65, 256>>>` (4 rows/block; 5 of 60 CUs had to run a second
+  block) to `<<<52, 320>>>` (5 waves/block, `row = blockIdx.x * 5 + wave` = 260 rows exactly, one
+  block per CU).  Per-row wave/lane mapping, `dot8_seq` order and the tail pack are bit-identical;
+  the tail's `tid < 256` guards keep the 5th wave out of the 256-value staging/pack.  Median
+  11.32 -> 11.23 ms (~0.09 ms/token) at that step.
+
+**Rejected / reverted in R160 (all measured, logged here).**
+- `k_hc_norm_quant`/`k_hc_post_norm_quant` grid 16 -> 32 (8 quant blocks/stream, `sm[256]`,
+  `h = hs >> 3`, `sb = hs & 7`): 82.4 tok/s / 11.88 ms, no gain; reverted.
+- Grid cap 360 for `M >= 1024`: 82.4/82.9 tok/s, no measurable end-to-end change (microbench gains
+  alone are kept in dispatch).
+- Overlapping the shared-expert chain with router top-k on a second stream (`g_sh_stream`/events):
+  82.6/83.4 with worse min/max, no gain; reverted.
+- Fused IQ3_S gate+up union pair `k_gemv_moe_union_pair_iq3s` (ROWS4, grid halved): 77.3/77.5 tok/s,
+  worse (register/shared pressure and half the blocks per shape); reverted.  (A sequential
+  pass-outer variant was not shipped.)
+- `k_hc_up_pre_quant` at 256 threads: 82.5/83.4; at 1024 threads: 84.5/11.61; both worse than 512.
+- `__syncwarp()` shared-memory sort stages: caught by chunk logits, replaced with full barriers.
+- Register/shuffle 512-key sort: neutral, reverted.
+
+**Gates (final tree).** `--verify`: argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03**;
+`make smoke` rc 0; `r26_forward` **549/549**; chunk 64/128/256 `--dump-logits` on p3155 tokens 2
+`cmp` **IDENTICAL** to `/tmp/ref{64,128,256}.bin`; hybrid `--arena-slabs 1` p275 chunk8 tokens2
+`cmp` **IDENTICAL** to `/tmp/hy_new.bin`; single-MTP vs non-MTP text identical; state-load p2100
+generated text identical to R159; p3664 5336-token generated text identical to R159.
+
+**Long-context 236,625-token prompt at ctx 262144 chunk 256 host-KV tier:** prefill
+**498.710 s = 474 tok/s** (R159 491.285 s = 482 tok/s; run-to-run drift, R160 is decode-focused),
+decode 16 tokens **79.5 tok/s** (median **12.31 ms/token**, p90 13.92, min 12.13, max 13.98) vs
+R159 77.1 tok/s / 12.95 ms (median), R158 64.5 / 15.52.  Per-token decode stages: gdn 0.2 ms,
+attn 0.4, ffn mixer 0.3, ffn routed 1.1-1.2, head 9.5-9.6, router 0.2, in-spans 11.7-11.9 ms
+(the two 13.3-13.4 outliers are in the max/p90).  Long-context generated text matches R159 exactly.

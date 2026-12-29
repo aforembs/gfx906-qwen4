@@ -667,3 +667,15 @@ histogram/parallel suffix, router bitonic/syncwarp, attention prefetch/split, de
 identical.  Optional T32 LPR4 128t large-row dispatch evaluated (r34) but no end-to-end gain and it
 re-associates chunk32 sums, so not shipped.  Still open: single-stream >=110 tok/s at 256K (remaining
 profile is dense GEMV/attention/GDN compute).
+
+**Updated by R160 (2026-12-29):** second decode-latency pass: router warp-shuffle bitonic
+(`11.90 us` vs `16.45`), flat active-block ranges for multi-job deep GEMV (360 cap for M>=1024),
+fused `k_hc_up_pre_quant` (up GEMV + pre-quant to non-overlapping tail), single-token attention
+micro-fusions (`qg+qnorm+rope`, `hadamard+gate_quant`, `hadamard64_pair`), QSA single-block top-k
+for `n_pool <= 2048`, and `k_hc_down_tail_quant` 52x320 grid (260 rows exact).  p2100 4K decode
+**~81-82 -> 85-87 tok/s** (median ~12.0 -> ~11.2-11.3 ms/token); p3155 chunk64/128/256 = 772/871/939
+tok/s; p3664 ctx8192 chunk256 prefill 942 tok/s.  Shared-memory sort stages now use full
+`__syncthreads()` (a wave-local `__syncwarp()` barrier pattern broke chunk logits on the cross-wave
+stage); `--verify` 198 / 1.152e+00 /
+5.937e-03, smoke rc0, r26 549/549, chunk 64/128/256 and hybrid logits cmp-identical, single-MTP and
+p2100/p5336 text identical.  **Long 236K R160:** prefill 498.710 s = 474 tok/s (R159 482, drift), decode 16 tokens **79.5 tok/s**, median **12.31 ms/token** (p90 13.92, min 12.13, max 13.98; R159 77.1 / 12.95); text matches R159.

@@ -2574,6 +2574,7 @@ struct GemvJobs {
     const __half * wd[NJOB];
     float * out[NJOB];
     int M[NJOB];
+    int boff[NJOB + 1];     // R160: flattened block ranges (active blocks only)
 };
 
 template <int BATCH, bool DOT4, int NJOB, int LPR = WAVE>
@@ -2586,12 +2587,16 @@ __global__ void k_gemv_q8s_deep_multi(GemvJobs<NJOB> J, const int8_t * __restric
     const int rsub = lane / LPR;
     const int bres = lane - rsub * LPR;
     const int npass = (nblk + LPR - 1) / LPR;
-    const int j = (int)blockIdx.y;
-    // R159: a multi-job grid shares gridDim.x across jobs of very different sizes (qkvz 12288 rows next
-    // to beta 64, the shared-expert coef row 1 next to its 512-wide gate): skip a block before staging
-    // its LDS activation when no row of this job can fall to it.  Block-uniform, and the row loop below
-    // is unchanged.
-    if (blockIdx.x * nwave * RPW >= J.M[j]) return;
+    // R160: jobs are laid out as disjoint ranges of active blocks in grid.x (boff[]), so a small job
+    // no longer launches dead blocks that share the largest job's grid width.  The same per-row wave
+    // mapping and arithmetic as before.
+    int j = 0;
+#pragma unroll
+    for (int jj = 1; jj < NJOB; ++jj)
+        if ((int)blockIdx.x >= J.boff[jj]) j = jj;
+    const int bx = J.boff[j + 1] - J.boff[j];
+    const int lb = (int)blockIdx.x - J.boff[j];
+    if (lb * nwave * RPW >= J.M[j]) return;
 
     extern __shared__ int8_t smem[];
     int4 * s_alo = reinterpret_cast<int4 *>(smem);           // BATCH*nblk int4
@@ -2612,8 +2617,8 @@ __global__ void k_gemv_q8s_deep_multi(GemvJobs<NJOB> J, const int8_t * __restric
     __syncthreads();
 
     const int m = J.M[j];
-    const int stride = gridDim.x * nwave * RPW;
-    const int rbase = (blockIdx.x * nwave + wave) * RPW + rsub;
+    const int stride = bx * nwave * RPW;
+    const int rbase = (lb * nwave + wave) * RPW + rsub;
     for (int row = rbase; row < m; row += stride) {
         float acc[BATCH];
 #pragma unroll
@@ -2666,23 +2671,26 @@ inline void launch_gemv_soa_deep_multi(const void * Wq[NJOB], const void * Wd[NJ
                                        const void * Ad, float * const out[NJOB], const int M[NJOB],
                                        int nblk, hipStream_t s) {
     const size_t lds = (size_t)BATCH * nblk * 32 + (size_t)BATCH * nblk * sizeof(float);
-    int mx = 0;
-    for (int j = 0; j < NJOB; ++j) mx = M[j] > mx ? M[j] : mx;
     constexpr int NT = LPR == WAVE ? 256 : 512;            // R116, as in launch_gemv_soa_deep_rows
     constexpr int RPW = WAVE / LPR;
     const int nwave = NT / WAVE;
-    int bx = (mx + nwave * RPW - 1) / (nwave * RPW);
-    if (bx < 1) bx = 1;
-    if (bx > 240) bx = 240;
-    if constexpr (LPR == WAVE) bx = (mx + 3) / 4 < 1 ? 1 : ((mx + 3) / 4 > 240 ? 240 : (mx + 3) / 4);
+    int total_bx = 0;
     GemvJobs<NJOB> J;
+    J.boff[0] = 0;
     for (int j = 0; j < NJOB; ++j) {
+        const int rows_per_block = nwave * RPW;
+        int bxj = (M[j] + rows_per_block - 1) / rows_per_block;
+        if (bxj < 1) bxj = 1;
+        const int cap = M[j] >= 1024 ? 360 : 240;     // R160: grid sweep; 360 wins at M >= 2048
+        if (bxj > cap) bxj = cap;
+        total_bx += bxj;
         J.wq[j] = (const int8_t *)Wq[j];
         J.wd[j] = (const __half *)Wd[j];
         J.out[j] = out[j];
         J.M[j] = M[j];
+        J.boff[j + 1] = total_bx;
     }
-    k_gemv_q8s_deep_multi<BATCH, DOT4, NJOB, LPR><<<dim3(bx, NJOB), NT, lds, s>>>(
+    k_gemv_q8s_deep_multi<BATCH, DOT4, NJOB, LPR><<<total_bx, NT, lds, s>>>(
         J, (const int8_t *)Aq, (const __half *)Ad, nblk);
 }
 
@@ -2719,7 +2727,15 @@ inline void launch_gemv_soa_deep_rows(const void * Wq, const void * Wd, const vo
     int bx = (M + nwave * RPW * ROWS - 1) / (nwave * RPW * ROWS);
     if (bx < 1) bx = 1;
     if (bx > 240) bx = 240;
-    if constexpr (LPR == WAVE) bx = gemv_blocks(M, ROWS);   // the shipped grid, untouched
+    if constexpr (LPR == WAVE) {
+        // R160: the actual row groups a block can serve are nwave*RPW*ROWS; gemv_blocks(M, ROWS)
+        // over-launched dead blocks for M < 240 and capped the 2048x4096 shapes at 240 where 360
+        // is 1.1x faster (microbench sweep: 15.35 vs 17.00 us).
+        int need = (M + nwave * RPW * ROWS - 1) / (nwave * RPW * ROWS);
+        if (need < 1) need = 1;
+        const int cap = M >= 1024 ? 360 : 240;
+        bx = need > cap ? cap : need;
+    }
     k_gemv_q8s_deep<BATCH, DOT4, 1, ROWS, LPR><<<bx, NT, lds, s>>>(
         (const int8_t *)Wq, (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, out, M, nblk);
 }
