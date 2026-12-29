@@ -1052,7 +1052,36 @@ __global__ void k_attn_split4g_q8_nt_sel(const int8_t * __restrict__ qq, const _
     for (int i = 0; i < GH; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) a[i][j] = 0.f;
-    for (int ci = c0 + csub; ci < c1; ci += cfl) {
+    // R159: the cell loop is a dependent chain of 129 global V loads per lane at one wave a CU.
+    // Prefetch four cells before the four in-order accumulations; same ci order and same adds.
+    int ci = c0 + csub;
+    for (; ci + 7 * cfl < c1; ci += 8 * cfl) {
+        int vv[8];
+        float vss[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int c = selz[ci + k * cfl];
+            const int8_t * vc = vq + ((size_t)kv * cstride + c) * nblk * QK8_0;
+            vv[k] = *reinterpret_cast<const int *>(vc + vb * QK8_0 + vo);
+            vss[k] = __half2float(vd[((size_t)kv * cstride + c) * nblk + vb]);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int v = vv[k];
+            const float vs = vss[k];
+            const float f0 = (float)(int)(signed char)(v & 0xff) * vs;
+            const float f1 = (float)(int)(signed char)((v >> 8) & 0xff) * vs;
+            const float f2 = (float)(int)(signed char)((v >> 16) & 0xff) * vs;
+            const float f3 = (float)(int)(signed char)((v >> 24) & 0xff) * vs;
+#pragma unroll
+            for (int i = 0; i < GH; ++i) {
+                if (i >= nh) break;
+                const float w = s_p[i * per + (ci + k * cfl - c0)];
+                a[i][0] += w * f0; a[i][1] += w * f1; a[i][2] += w * f2; a[i][3] += w * f3;
+            }
+        }
+    }
+    for (; ci < c1; ci += cfl) {
         const int c = selz[ci];
         const int8_t * vc = vq + ((size_t)kv * cstride + c) * nblk * QK8_0;
         const int v = *reinterpret_cast<const int *>(vc + vb * QK8_0 + vo);
@@ -1378,6 +1407,119 @@ inline void launch_moe_setup(const float * logits, const int2 * assign, const in
                                                                    weight, nexp, k);
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) printf("  moe_setup failed: %s\n", hipGetErrorString(e));
+}
+
+// R159: single-token router top-k + MoE setup in one launch.  `k_router_topk` (64 threads) and
+// `k_moe_setup` (256 threads) are consecutive and both one block a token; keeping wave 0 on the top-k
+// and all 256 threads on the setup (same thread/reduction mapping as the two separate kernels) removes
+// 40 launches a token with identical arithmetic and assignment tables.
+template <int PER, bool BALLOT>
+__global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __restrict__ assign,
+                                    float * __restrict__ rweight, const int * __restrict__ slot_of,
+                                    int2 * __restrict__ as_g, int2 * __restrict__ as_d,
+                                    float * __restrict__ weight, int nexp, int k) {
+    extern __shared__ double smoe[];
+    double * red = smoe;
+    double * pe = smoe + blockDim.x;
+    const int i = threadIdx.x;
+    // R159: all 256 threads sort the 256 keys bitonically in shared memory (36 compare-exchange
+    // barriers, ~7.8 us) instead of one wave doing 8 serial max+ballot rounds (~13.0 us).  The key is
+    // the sigmoid score bits and ~index, the same total order as router_topk_body (score desc, lowest
+    // index on a tie); padding for nexp < 256 has key 0, below every valid sigmoid key.
+    __shared__ unsigned long long sk[256];
+    {
+        unsigned long long key = 0;
+        if (i < nexp) {
+            const float sc = 1.f / (1.f + __expf(-logits[i]));
+            key = ((unsigned long long)__float_as_uint(sc) << 32) | (unsigned)(~i);
+        }
+        sk[i] = key;
+        __syncthreads();
+        for (int kk = 2; kk <= 256; kk <<= 1) {
+            for (int j = kk >> 1; j > 0; j >>= 1) {
+                if (j >= WAVE) __syncthreads();
+                const int ixj = i ^ j;
+                if (ixj > i && ixj < 256) {
+                    const bool desc = (i & kk) == 0;
+                    const unsigned long long a = sk[i], b = sk[ixj];
+                    if ((a > b) != desc) { sk[i] = b; sk[ixj] = a; }
+                }
+                if (j >= WAVE) __syncthreads();
+                else __syncwarp();
+            }
+        }
+        if (i < k) {
+            const unsigned long long k2 = sk[i];
+            assign[i] = make_int2((int)(~(unsigned)(k2 & 0xffffffffu)), 0);
+            rweight[i] = __uint_as_float((unsigned)(k2 >> 32));
+        }
+    }
+    __threadfence_block();
+    __syncthreads();
+
+    // R159: the reduction tree is the same exact binary tree, but once s <= 64 the active lanes are
+    // all in wave 0, so only a wave sync is needed between those stages; full block barriers are kept
+    // only around s = 128 and after the final result is published.
+    double mx = -1e300;
+    for (int e = i; e < nexp; e += blockDim.x) mx = fmax(mx, (double)logits[e]);
+    red[i] = mx;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (s > 64) {
+            if (i < s) red[i] = fmax(red[i], red[i + s]);
+            __syncthreads();
+        } else if (i < 64) {
+            if (i < s) red[i] = fmax(red[i], red[i + s]);
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    mx = red[0];
+    double p = 0.0;
+    for (int e = i; e < nexp; e += blockDim.x) {
+        const double v = exp((double)logits[e] - mx);
+        pe[e] = v;
+        p += v;
+    }
+    red[i] = p;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (s > 64) {
+            if (i < s) red[i] += red[i + s];
+            __syncthreads();
+        } else if (i < 64) {
+            if (i < s) red[i] += red[i + s];
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    const double sum = red[0];
+    if (i < k) {
+        const int e = assign[i].x;
+        const int sl = slot_of[e];
+        as_g[i] = make_int2(sl, 0);
+        as_d[i] = make_int2(sl, i);
+        red[i] = pe[e] / sum;                       // same division, now in parallel across the k picks
+    }
+    __syncthreads();
+    if (i == 0) {
+        double s8 = 0.0;
+        for (int r = 0; r < k; ++r) s8 += red[r];
+        for (int r = 0; r < k; ++r)
+            weight[r] = (float)(red[r] / s8);
+    }
+}
+
+inline void launch_router_topk_setup(const float * logits, int2 * assign, float * rweight,
+                                     const int * slot_of, int2 * as_g, int2 * as_d, float * weight,
+                                     int nexp, int k, hipStream_t s) {
+    const int threads = 256;
+    if (nexp == 128)
+        k_router_topk_setup<2, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
+            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k);
+    else
+        k_router_topk_setup<8, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
+            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k);
 }
 
 // ---------------------------------------------------------------- router fused (R39)
@@ -1756,7 +1898,10 @@ inline void launch_attn_split4g_q8_nt(const void * qq, const void * qd, const vo
     const int nsmax = Tmax <= 64 ? 4 : 16;           // gridDim.y: the widest split any token in the chunk uses
     const int per = (Tmax + nsmax - 1) / nsmax;
     const int gh = nq / nkv;
-    const int gsz = gh < 4 ? gh : 4;
+    // R159: single-token decode is latency-bound with only 64 blocks at GH=4 (one wave per CU); split
+    // the 8 query heads per kv head into smaller groups for more concurrent blocks.  Per-head math and
+    // the 16-way split are unchanged, so this is bit-identical.
+    const int gsz = ntok == 1 ? 1 : (gh < 4 ? gh : 4);
     const int npair = (gh + gsz - 1) / gsz;
     const size_t lds = sizeof(float) * (size_t)gsz * per;
     if (lds > 32 * 1024) { fprintf(stderr, "attn split4g nt: %d heads x chunk %d needs %zu B of LDS\n",
@@ -1796,7 +1941,9 @@ inline void launch_attn_split4g_q8_nt_sel(const void * qq, const void * qd, cons
     if (ntok <= 0) return;
     const int ncell = nblk * QK8_0;
     const int gh = nq / nkv;
-    const int gsz = gh < 4 ? gh : 4;
+    // R159: same latency fix as the non-selected path -- single-token decode splits the 8 query heads
+    // per kv head into 1-head blocks so the grid fills the CUs (256 blocks vs 64).
+    const int gsz = ntok == 1 ? 1 : (gh < 4 ? gh : 4);
     const int npair = (gh + gsz - 1) / gsz;
     const int per = (2051 + 15) / 16;
     const size_t lds = sizeof(float) * (size_t)gsz * (size_t)per;

@@ -136,13 +136,20 @@ inline int moe_group_g_iq2xxs = 4;
 inline int moe_group_g_iq2xs = 4;
 inline int moe_group_g_iq3xxs = 4;
 
-inline int moe_union_bx(int rows, int nassign, int rows_per_iter = 4) {
+inline int moe_union_bx(int rows, int nassign, int rows_per_iter = 4, int ngrp = 1) {
     const int n = nassign > 0 ? nassign : 1;
     const int cap = moe_union_cap > 0 ? moe_union_cap : (nassign >= 32 ? (7 * n > 480 ? 7 * n : 480) : 240);
     int bx = cap / n;
+    // R159: a block covers ngrp groups x rows_per_iter rows per stride; do not launch row blocks that
+    // have no rows at all (they would still build the format's shared dequant tables and stage the
+    // activation).  At nassign 8 the old cap launched 30 blocks for the IQ3_S down shape where the
+    // LPR=8 kernel has NGRP=32 and only 16 blocks carry work: 26.7 us -> 16.4 us in the union bench.
     const int row_blocks = (rows + rows_per_iter - 1) / rows_per_iter;
+    const int work_blocks = (rows + rows_per_iter * ngrp - 1) / (rows_per_iter * ngrp);
     if (bx < 1) bx = 1;
     if (bx > row_blocks) bx = row_blocks;
+    if (bx > work_blocks) bx = work_blocks;
+    if (bx < 1) bx = 1;
     return bx;
 }
 

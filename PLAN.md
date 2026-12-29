@@ -1318,3 +1318,40 @@ measurement is now done.**
 4. **Still open**: single-stream >=110 tok/s at 256K (dense GEMV/attention compute); optional tile
    T32 LPR4 128t for large-row chunk shapes (re-associates sums; needs KL/max-diff gate); 8 h soak /
    p99 latency (skipped); NemoChonk port (separate scope).
+
+
+## 12. Status after R159 and what is left (2026-12-29)
+
+**R159 is the single-stream decode-latency pass on top of R158; it raises 4K decode ~24% and the
+236K decode ~20%, but the 110 tok/s gate remains open.**
+
+1. **Decode latency (R159, p2100 ctx4096 chunk64 state-load, 32 tokens):** baseline R158 **66.5
+   tok/s** (median 14.76 ms/token) -> **~82-83 tok/s** (median **~12.0 ms/token**).  Changes:
+   attention `k_attn_split4g_q8_nt_sel` single-token grid 256 blocks + 8-cell prefetch; router
+   `k_router_topk_setup` 256-key shared-memory bitonic sort with wave-local `__syncwarp()` stages and
+   parallel division/reduction (microbench 19.69 -> 15.67 us/launch); deep GEMV dispatch for
+   M2048/nblk128 (deep arm 26.5 -> 17.1 us per shape bench) + 2-block prefetch; multi-job skip of dead
+   blocks before LDS staging; `moe_union_bx` work-block cap (2048x16 bx30 26.74 -> bx16 16.36 us);
+   producer→Q8-pack fusions (`gdn_norm_gate_quant`, `attn_gate_quant`, `hadamard64_quant`,
+   `hc_down_tail_quant`, `gdn_conv_qk_gate`, `head_rmsnorm_rope`), rewritten `moe_swiglu_quant` and
+   `hc_norm/post` grid16 / `hc_pre` grid16; QSA `n_pool >= 512` sorted fast path with fused
+   `k_qsa_hist_thresh` and parallel 256-bin suffix scan (single-thread scan was ~15 us).  All changes
+   are bit-identical to the arithmetic they replace.
+2. **Long-context 256K re-measured (R159):** 236,625-token prompt at ctx 262144 chunk 256 host-KV
+   tier: prefill **491.285 s = 482 tok/s** (R158 604.239 s = 392 tok/s), decode 16 tokens **77.1
+   tok/s** (median **12.95 ms/token**, p90 13.32; R158 64.5 tok/s / 15.52 ms).  Prefill also benefits
+   from the batch-path producer/pack fusions; decode remains below the 110 tok/s gate (~9.1 ms target)
+   with the remaining budget in dense GEMV / attention / GDN compute (profile: deep_multi 1.10 ms,
+   q8s 0.98, hc_down_tail 0.85, deep 0.74, attn nt_sel 0.69, narrow 0.66, router ~0.45, MoE unions
+   ~1.8, hc post/pre 0.71, gdn step 0.33, swiglu 0.30, heads/rope 0.26, QSA ~0.4).
+3. **Gates:** `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** unchanged;
+   `make smoke` rc 0; `r26_forward` **549/549**; chunk 64/128/256 `--dump-logits` p3155 tokens 2
+   `cmp` identical to `/tmp/ref{64,128,256}.bin`; hybrid `--arena-slabs 1` p275 chunk8 tokens2 `cmp`
+   identical to `/tmp/hy_new.bin`; single-MTP vs non-MTP text identical; state-load p2100 and p3664
+   pos5336 generated text identical to R158 (`/tmp/gfxbase`).
+4. **Item 2 (optional tile T32 LPR4 128t for large-row chunks) evaluated and closed:** R157's
+   r34 comparison was against the old walk arm; the shipped T32 dispatch already picks near-best LPR
+   arms and chunk64/128/256 use T64/T128 tiles.  Switching T32 M>=4096 to LPR4/NT128 changed chunk32
+   logits with no end-to-end gain (599 -> 597 tok/s on p3155 chunk32); reverted to preserve bit-identity.
+5. **Still open:** single-stream >=110 tok/s at 256K (compute floor); 8 h soak / p99 latency (skipped);
+   NemoChonk port (separate scope).

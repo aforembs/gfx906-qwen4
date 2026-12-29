@@ -556,7 +556,7 @@ template <int LPR, int SLOTS>
 inline void launch_gemv_moe_union_iq2s_arm(const void * W, const void * Aq, const void * Ad,
                                             float * out, const int2 * assign, int rows, int nblk,
                                             int nassign, hipStream_t s) {
-    const dim3 grid(moe_union_bx(rows, nassign), nassign);   // R120: see q8.hpp
+    const dim3 grid(moe_union_bx(rows, nassign, 4, 256 / LPR), nassign);   // R120/R159: see q8.hpp
     k_gemv_moe_union_iq2s<SLOTS, LPR><<<grid, 256, 0, s>>>(
         (const iq2s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
 }

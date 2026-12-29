@@ -9976,3 +9976,138 @@ split-K decision:
   **62.6 → 66.9 tok/s** (14.89 ms/token new); `--profile --prefill-chunk 256` works (the R157 abort
   was an unguarded prompt>ctx; that now exits rc 2 with a clear message), and the 236K profile run above
   also used chunk 256 successfully.
+
+## R159 — Decode latency pass: attention prefetch/split, router bitonic top-k, deep-arm dispatch, union grid cap, producer→Q8 fusions, QSA histogram/parallel suffix (2026-12-29)
+
+Baseline for this rung is commit `8ecea0f` (R158) built in `/tmp/gfxbase`; all A/Bs use the same
+command: p2100 ctx4096, `--prefill-chunk 64 --device-ffn --arena ... --no-gather --state-load
+/tmp/p2100.sav --prompt-file /tmp/p2100.txt --tokens 32 --temp 0 --profile`.  Baseline **66.5 tok/s**
+(median **14.76 ms/token**); final tree **~82-83 tok/s** (median **~12.0 ms/token**, +~24%).  Every
+kernel change below reproduces the exact arithmetic and reduction order of the kernel(s) it replaces,
+so the `--verify` gate was unchanged at every step (argmax 198, max |dlogit| 1.152e+00, KL 5.937e-03)
+and the generated text matches the R158 binary at p2100 (pos 2103) and p3664 (pos 5336).
+
+**Attention / small-kernel path.**
+- `k_attn_split4g_q8_nt_sel` uses `gsz = ntok == 1 ? 1 : min(gh,4)` (single-token decode 256 blocks
+  instead of 64); `gsz = 2` was measured worse (71.2 vs 71.8 tok/s) and kept at 1.  The `selz` cell
+  loop prefetches **8 cells** (`vv[8], vss[8]`, accumulating in the original `ci` order); prefetching
+  16 was measured neutral/worse (81.8 tok/s, 12.14 ms vs 82.9, 12.02) and reverted to 8.
+- `k_router_topk_setup<PER, BALLOT>` (callers pass `<2,true>` / `<8,true>`) replaces the serial
+  max+ballot top-k with a **256-key bitonic sort** in `__shared__ unsigned long long sk[256]`
+  (key = `__float_as_uint(sigmoid) << 32 | (unsigned)(~i)`, padding key 0; writes
+  `assign[i] = make_int2(~(key & 0xffffffff), 0)` and `rweight[i] = __uint_as_float(key >> 32)`).
+  Microbench `/tmp/bench_topk2.hip`: old 13.04 us -> bitonic **7.83 us** (3 trials incl. tie).
+  Further R159 change: stages with `j >= WAVE` use full `__syncthreads()` around the compare/exchange,
+  stages `j < WAVE` are wave-local and use `__syncwarp()` (`__syncwarp()` before/after the cross-wave
+  stage); the max/sum reduction tree is identical but only uses full barriers at `s = 128` and after
+  the final result, with wave-local `__syncwarp()` for `s <= 64` (active lanes are wave 0).  The
+  `pe[e]/sum` division for the k picks moved into the parallel `red[i]` path.  `/tmp/bench_router`
+  `k_router_topk_setup<8,true>`: 19.69 -> **15.67 us**; profile 0.653 -> ~0.4 ms/token (40 launches).
+- `k_head_rmsnorm_rope` / `launch_head_rmsnorm_rope`: one wave per `(token, head)`, `v[KK]`
+  (`KK = D/WAVE`), pair `(j, j+32)` exchanged with `__shfl_xor(v[0], 32)`, `n_dims == 64` fast path;
+  replaces `head_rmsnorm + rope_neox` at idx prefill/decode, iq decode and qr/kf decode.  Profile
+  0.294 -> **0.260 ms/token** (32 launches); single-run median is break-even/noisy (p90 12.49 -> 13.19
+  in one run), kept because the profile kernel time is lower and verify is exact.
+
+**Dense GEMV / MoE union dispatch.**
+- `launch_gemv_soa_any` sends `BATCH == 1 && nblk > 64 && M > 512` (the M=2048 / nblk=128 `wo` shape,
+  40 launches/token) to the LDS-staged deep arm.  `/tmp/bench_shapes.hip`: 2048x4096 any 26.53 ->
+  **17.10 us** (deep); 8192x2048 any 31.09 vs deep 48.44, head 248320x64 any 660.95 (818 GB/s) vs
+  deep 785.97, 8192x256 4.73 vs 17.68, 2048x512 3.87/7.04, 260x8192 8.07/8.08, 512x2048 4.36/4.44,
+  256x2048 3.83/4.16.  /tmp/bench_wo.hip dense arms: cap240 25.48 us/350 GB/s, q8s grid180 19.95/447,
+  deep 16.98/525, splitk2 26.05, splitk4 24.30.
+- `k_gemv_q8s_deep` adds an extra 2-block prefetch (`p + 2 <= npass_l`) inside the
+  `BATCH == 1 && LPR == WAVE` branch after the existing 4-block prefetch (same p order, same
+  `dot8_seq`/scale arithmetic); other instantiations keep the rolled loop.
+- `k_gemv_q8s_deep_multi`: block-uniform `if (blockIdx.x * nwave * RPW >= J.M[j]) return;` **before**
+  the LDS activation staging, skipping dead blocks of small jobs sharing a grid with qkvz.
+- `moe_union_bx(rows, nassign, rows_per_iter=4, int ngrp=1)` caps the grid by
+  `work_blocks = (rows + rows_per_iter*ngrp - 1)/(rows_per_iter*ngrp)` so no block launches with zero
+  rows (e.g. IQ3_S down rows=2048 nassign=8: grid 30 -> 16 blocks).  Call sites updated with
+  `256 / LPR` (the variable `NGRP` is template-local; do not reference it in `iq3s.hpp`).
+  `/tmp/bench_moe.hip`: rows=2048 nblk16 lpr8 **bx16 16.36 us (220 GB/s) vs bx30 26.74 us (135
+  GB/s)**; rows=512 nblk64 lpr32 bx20 13.83 us (261 GB/s).
+
+**Producer → Q8-pack fusions (all byte-identical to the replaced sequences).**
+- `k_moe_swiglu_quant` rewritten `<<<rows * 8, 64>>>`, `row = blockIdx.x >> 3`, `pair = blockIdx.x & 7`,
+  `blk = pair*2 + (lane >> 5)`, `el = lane & 31` (64 blocks for the 8 routed experts instead of 16;
+  same amax/127 + `lrintf`; max uses `__shfl_xor` 16..1 inside the 32-lane half-wave, since gfx906 is
+  wave64).
+- `k_hc_norm_quant` / `k_hc_post_norm_quant` now `dim3(16, ntok)` (`h = hs >> 2`, `sb = hs & 3`,
+  `sm[512]`, `nblk_chunk = 512/QK8_0`, `k = sb*2 + kk`, `(k>>1)==sb` for the `cur` write); together
+  with swiglu this was 66.5 -> **70.5 tok/s** (14.79 -> 13.92 ms).  Grid 8 (`hf`, `sm[1024]`) tried
+  late: 81.2 tok/s / 12.22 ms -> reverted to 16.
+- `k_hc_pre_quant` now `dim3(16, ntok)`, 128 threads, `chunk = n_embd/16`, `sm[128]`: 80.6 ->
+  **82.0 tok/s** (median 12.13 ms) in that step.
+- New `k_gdn_norm_gate_quant<128>` / `launch_gdn_norm_gate_quant` (GDN gated RMSNorm + 32-value-block
+  pack, one wave64 per value head, 2 values/lane); `k_attn_gate_quant` / `launch_attn_gate_quant`
+  (one 64-thread block per 64 values, two half-wave Q8 blocks); `k_hadamard64_quant` /
+  `launch_hadamard64_quant` (in-place Hadamard64 + both 32-value blocks packed by the two half waves;
+  replaces `hadamard64` + `quant_q8` on attention qnr decode/batch paths); `k_hc_down_tail_quant` /
+  `launch_hc_down_tail_quant` (65 blocks x 256 threads, 4 rows/block, `s_alo[256]/s_ahi[256]/s_d[256]`
+  SoA staging, 4 weight-block prefetch per lane, `dot8_seq`, wave reduction, `__threadfence()` +
+  `atomicAdd(ctr,1)` grid barrier, last block runs `k_hc_tail_quant`'s sigmoid + 8-block pack on
+  `s_d`; needs `int *hc_ctr` = `BSlice.hc_ctr`, global `g_hc_ctr`, zeroed in `workspace_init`, bound
+  in `bind_slot`).  Fused at `ffn_half` and the mixer decode site (gated
+  `g_device_mixer && rows == 260 && nblk == 256`; the 256-row head mixer keeps `gemv_dev`).
+  Profile 80 launches/token, 0.854-0.910 ms/token (was gemv 0.74 + tail 0.31) -> **77.3 tok/s**
+  (12.74 ms).
+- `k_gdn_conv_qk_gate` (33 blocks x 256): conv1d+silu (staging `sy[256]` for q/k norms), q/k L2 norms
+  for the `n_k_heads` blocks (`wave < 2`, `h = blockIdx.x*2 + wave`), extra block runs
+  `k_gdn_gate_beta`'s 32-thread formulas; replaces `launch_gdn_conv` + `launch_gdn_qk_norm` +
+  `launch_gdn_gate_beta` -> **80.1 tok/s** (12.25 ms).
+
+**QSA top-k fast path (single-token long-context decode).**
+- `qsa_topk_state` gained `int done[2];`; `launch_qsa_topk_any` threshold lowered `n_pool >= 1024`
+  -> **>= 512**; `k_qsa_sort512` launched `<<<1,512>>>` (one key per thread).
+- `k_qsa_hist` + `k_qsa_thresh` replaced by one `k_qsa_hist_thresh(score, n_pool, st, hist, round)`:
+  per-block shared histogram added to global, `__threadfence()`, `atomicAdd(&st->done[round-1],1)`,
+  last block re-reads the global hist into shared, computes the **256-bin suffix sum in parallel**
+  (Hillis-Steele integer adds in `sh[512]` ping-pong; exact, associative), finds the unique bin with
+  `S[bin] >= k > S[bin+1]`, and applies the identical float threshold arithmetic; all 256 threads
+  zero `hist`.  (The old single-thread 256-bin scan cost ~15 us; a first attempt at a 256-thread
+  `k_qsa_thresh` microbench was slower: old32 16.43 us vs new256 **19.34 us**, so it was not kept.)
+  The earlier memset-only-`st->top` optimisation was reverted to `hipMemsetAsync(st, 0,
+  sizeof(qsa_topk_state), s)` for `done[]`; `k_qsa_max` block 0 zeroes `hist` so round 1 starts clean
+  without a copy-engine memset.  Launcher order: `k_qsa_max` -> `k_qsa_hist_thresh(round 1)` ->
+  `k_qsa_hist_thresh(round 2)` -> `k_qsa_emit_split`.  qsa profile sum ~0.7 -> ~0.4 ms/token; text
+  at pos2103 and pos5336 matches the R158 binary exactly (including the multi-block grid at pos5336).
+
+**Rejected / reverted this rung** (all measured, none shipped): `BLOCKS_PER_CU` 4->6 + grid capping in
+`q8_gemv.hip` (75.0 tok/s, worse); `narrow_lpr_for nblk <= 8 ? 8` +
+`launch_gemv_soa_narrow<BATCH,8>` (79.7 vs 80.1); `gsz = 2` for attn split4g (71.2 vs 71.8);
+`k_hc_norm/post` grid 8 (81.2/12.22 vs 80.9/12.15); `k_qsa_thresh` 256-thread (microbench slower);
+memset-only-`st->top` (broke `done[]`); 16-cell attention prefetch (81.8/12.14 vs 82.9/12.02).
+
+**Measured.**
+- p2100 ctx 4096 chunk 64 state-load decode 32 tokens: **66.5 -> ~82-83 tok/s**, median **14.76 ->
+  ~12.0 ms/token**; p3155 chunked prefill: chunk64 **769 tok/s**, chunk128 **871**, chunk256 **935**.
+  p3664 ctx8192 chunk256 prefill **933 tok/s**, decode **82.0 tok/s** (4 tokens).
+- Profile at final tree: `k_gemv_q8s_deep_multi<1,true,2,64>` ~1.10 ms/token, `k_gemv_q8s<1,true,1,1>`
+  ~0.98, `k_hc_down_tail_quant` ~0.85, `k_gemv_q8s_deep<1,true,1,1,64>` ~0.74,
+  `k_attn_split4g_q8_nt_sel<8,1>` ~0.69, `k_gemv_q8s_narrow<1,16>` ~0.66 (121 launches, 8192x256),
+  `k_router_topk_setup<8,true>` ~0.65 (standalone 19.69 -> 15.67 us/launch after the barrier fix), MoE unions ~1.8 total,
+  `k_hc_post_norm_quant` ~0.38, `k_hc_pre_quant` ~0.33, `k_gdn_step<128>` ~0.33,
+  `k_moe_swiglu_quant` ~0.30, `k_hc_norm_quant` ~0.26, `k_head_rmsnorm_rope` ~0.26,
+  `k_moe_combine_shared` ~0.20, copies ~0.19, `k_gdn_conv_qk_gate` ~0.16, QSA chain ~0.4.
+  Remaining gap to the 110 tok/s gate is dense GEMV / attention / GDN compute.
+- **Gates**: `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03**; `make smoke` rc 0;
+  `r26_forward` **549/549**; chunk 64/128/256 `--dump-logits` on p3155 tokens 2 **`cmp` identical** to
+  `/tmp/ref{64,128,256}.bin` (R158); hybrid `--arena-slabs 1` p275 chunk 8 tokens 2 **`cmp` identical**
+  to `/tmp/hy_new.bin`; single-MTP vs non-MTP text identical; state-load decode p2100 text identical
+  to `/tmp/gfxbase`; p3664 5336-token multi-block QSA text identical to `/tmp/gfxbase`.
+- **Long-context 236,625-token prompt** at ctx 262144 chunk 256 host-KV tier: prefill **491.285 s = 482 tok/s** (R158: 604.239 s = 392 tok/s; R154's 234,560-token run
+  was 643.432 s = 365 tok/s), decode 16 tokens **77.1 tok/s** (median **12.95 ms/token**, p90 13.32,
+  min 12.62, max 13.68), vs R158 64.5 tok/s / 15.52 ms.  The phase span for prefill is 476.6 s of
+  491.3 s (attn 445.2 s, gdn 31.4 s); decode stages per token are head 9.6 ms, routed FFN 1.3-1.4,
+  gdn 0.3, attn 0.5, mixer 0.4, router 0.2, in-spans 12.1-12.8 ms.  Long-context decode is still
+  below the 110 tok/s gate (needs ~9.1 ms); the remaining budget is dense GEMV/attention compute.
+- **Item 2 (tile T32 LPR4 128t for large-row chunks) evaluated and NOT shipped.**  R157's r34 table
+  compared the tile T32 LPR4/NT128 arm against the old `arm_shipped` walk (114.94 -> 76.32 us/token
+  head, 6.68 -> 3.09 qkvz), but the runner's existing T32 dispatch already picks LPR4/NT128 for
+  `M >= 11000` (head) and near-best LPR8/NT256 for qkvz/wo (r34: 3.25/3.16 vs 3.09/4.36) and
+  LPR8/NT128 for ssm_out (1.55).  Changing the T32 dispatch to LPR4/NT128 for `M >= 4096` (catching
+  hc_up 8192x256, r34 0.97 -> 0.81 us/token) changed chunk-32 logits (re-associated LPR8->LPR4
+  reduction) with **no end-to-end gain** on p3155 chunk 32 (599 -> 597 tok/s) and would break the
+  chunk reference bit-identity gate; reverted.  Chunk 64/128/256 already route to the separate T64/T128
+  tiles.  Decision: keep the shipped dispatch and no reduction-order change.

@@ -413,12 +413,12 @@ inline void launch_gemv_moe_union_iq3s_arm(const void * W, const void * Aq, cons
     // bx 3/4 rows 84.5 us, bx 7/4 rows 65.3, bx 7/2 rows 57.7).  Both are schedules, not results -- see
     // `moe_union_bx` in q8.hpp.
     if (nassign >= 32) {
-        const dim3 grid(moe_union_bx(rows, nassign, 2), nassign);
+        const dim3 grid(moe_union_bx(rows, nassign, 2, 256 / LPR), nassign);
         k_gemv_moe_union_iq3s<SLOTS, LPR, 2><<<grid, 256, 0, s>>>(
             (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
         return;
     }
-    const dim3 grid(moe_union_bx(rows, nassign), nassign);
+    const dim3 grid(moe_union_bx(rows, nassign, 4, 256 / LPR), nassign);
     k_gemv_moe_union_iq3s<SLOTS, LPR><<<grid, 256, 0, s>>>(
         (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
 }

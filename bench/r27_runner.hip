@@ -1155,7 +1155,7 @@ static int g_idx_max_pool = 0;
 static inline void launch_qsa_topk_any(const float * score, int * top, int T0, int max_pool, int ntok,
                                        hipStream_t s, int max_npool) {
     const int n_pool = (T0 + 1) / 4;
-    if (ntok == 1 && n_pool >= 1024 && g_idx_topk_scratch) {
+    if (ntok == 1 && n_pool >= 512 && g_idx_topk_scratch) {
         launch_qsa_topk_sorted(score, n_pool, 512, top, g_idx_topk_scratch, s);
     } else {
         launch_qsa_topk_fused(score, top, T0, max_pool, ntok, s, max_npool);
@@ -1216,7 +1216,7 @@ static __half * g_ad, * g_ad2, * g_dad;
 static uint8_t * g_stage_g, * g_stage_u, * g_stage_d;   // the 8 picked expert slabs, per projection
 static float * g_ple_emb;
 static signed char * g_ks;                               // IQ4_NL's table (the union kernels take it)
-static int * g_tok_out;
+static int * g_tok_out, * g_hc_ctr;
 static float * g_pv;
 static int * g_pi;
 
@@ -1305,7 +1305,7 @@ struct BSlice {
     float *moe, *she, *ffn, *xout, *loh, *inj, *sw, *sw8, *sh3, *d_wo, *rweight, *plekey, *pkn, *pqn;
     float *shg, *shu, *shc, *shs;                              // R111: the shared expert, batched
     float *pg, *pcn, *ple_emb, *head, *pv, *router_act;
-    int *tok_out, *d_perm;
+    int *tok_out, *d_perm, *hc_ctr;
     int2 *assign, *d_as_g, *d_as_d, *d_as_a, *d_as_b;
     // R120: the attention block's per-token scratch when the chunk's attention is one launch.  A prefill
     // chunk shares one `State` (its tokens are one sequence), so `S.pacc` would be the same buffer for
@@ -1430,8 +1430,11 @@ static void slices_init() {
     for (int t_ = 0; t_ < g_nb; ++t_) {
         int * tk = (int *)dalloc_bytes(sizeof(int));
         int * dp = (int *)dalloc_bytes(sizeof(int) * KTOP);
+        int * hc = (int *)dalloc_bytes(sizeof(int));
+        HIPCHK(hipMemset(hc, 0, sizeof(int)));
         bs[(size_t)t_].tok_out = tk;
         bs[(size_t)t_].d_perm = dp;
+        bs[(size_t)t_].hc_ctr = hc;
         bs[(size_t)t_].x_valid = false;
     }
 #undef SF
@@ -1453,7 +1456,7 @@ static void bind_slot(int t) {
     g_sh3 = b.sh3; g_d_wo = b.d_wo; g_rweight = b.rweight; g_plekey = b.plekey; g_pkn = b.pkn;
     g_pqn = b.pqn; g_pg = b.pg; g_pcn = b.pcn; g_ple_emb = b.ple_emb; g_head = b.head; g_pv = b.pv;
     g_iq = b.iq; g_iqn = b.iqn; g_ik = b.ik; g_itop = b.itop; g_isel = b.isel;
-    g_router_act = b.router_act; g_tok_out = b.tok_out; g_d_perm = b.d_perm;
+    g_router_act = b.router_act; g_tok_out = b.tok_out; g_d_perm = b.d_perm; g_hc_ctr = b.hc_ctr;
     g_assign = b.assign; g_d_as_g = b.d_as_g; g_d_as_d = b.d_as_d; g_d_as_a = b.d_as_a; g_d_as_b = b.d_as_b;
     g_aq = b.aq; g_aq2 = b.aq2; g_daq = b.daq; g_ad = b.ad; g_ad2 = b.ad2; g_dad = b.dad;
     g_shq = b.shq; g_shd = b.shd;
@@ -2195,13 +2198,12 @@ __global__ void k_moe_swiglu(const float * __restrict__ g, const float * __restr
 __global__ void k_moe_swiglu_quant(const float * __restrict__ g, const float * __restrict__ u,
                                    int8_t * __restrict__ qs, __half * __restrict__ d,
                                    int rows, int nblk) {
-    // 256 threads = 4 wave64s, each wave its two 32-value Q8 blocks; two blocks a row cover FF=512.
-    const int row = (int)(blockIdx.x >> 1);
-    const int half = (int)(blockIdx.x & 1);
-    const int tid = (int)threadIdx.x;
-    const int wave = tid / WAVE;
-    const int lane = tid % WAVE;
-    const int blk = half * 8 + wave * 2 + (lane >> 5);
+    // R159: one 64-thread wave per block, each half-wave one 32-value Q8 block, 8 blocks a row
+    // (16 Q8 blocks in FF=512) -- 64 blocks for the 8 routed experts instead of 16, same arithmetic.
+    const int row = (int)(blockIdx.x >> 3);
+    const int pair = (int)(blockIdx.x & 7);
+    const int lane = (int)threadIdx.x % WAVE;
+    const int blk = pair * 2 + (lane >> 5);
     const int el = lane & 31;
     if (row >= rows || blk >= nblk) return;
     const int off = blk * QK8_0 + el;
@@ -2218,7 +2220,7 @@ __global__ void k_moe_swiglu_quant(const float * __restrict__ g, const float * _
 }
 static inline void launch_moe_swiglu_quant(const float * g, const float * u, int8_t * qs, __half * d,
                                            int rows, int nblk, hipStream_t s) {
-    k_moe_swiglu_quant<<<rows * 2, 256, 0, s>>>(g, u, qs, d, rows, nblk);
+    k_moe_swiglu_quant<<<rows * 8, 64, 0, s>>>(g, u, qs, d, rows, nblk);
 }
 
 // R158: fused hc_pre + Q8 quantiser for `mixed` (NEMBD=2048, 64 blocks).  One 1024-thread block a token:
@@ -2227,21 +2229,25 @@ static inline void launch_moe_swiglu_quant(const float * g, const float * u, int
 __global__ void k_hc_pre_quant(const float * __restrict__ x, const float * __restrict__ gate,
                                float * __restrict__ mixed, int n_embd, float scale,
                                int8_t * __restrict__ qs, __half * __restrict__ d, int nblk) {
-    const int t = (int)blockIdx.x;
-    __shared__ float sm[2048];
+    const int t = (int)blockIdx.y;
+    const int sb = (int)blockIdx.x;                 // R159: 16 blocks a token, 128 mixed values each
+    const int chunk = n_embd / 16;
+    __shared__ float sm[128];
     const int tid = (int)threadIdx.x;
     const int nt = (int)blockDim.x;
     const int dim = 4 * n_embd;
     const float * xp = x + (size_t)t * dim;
     const float * gp = gate + (size_t)t * dim;
     float * mp = mixed + (size_t)t * n_embd;
-    for (int i = tid; i < n_embd; i += nt) {
+    const int base = sb * chunk;
+    for (int j = tid; j < chunk; j += nt) {
+        const int i = base + j;
         const float v0 = xp[i] / (1.f + __expf(-gp[i]));
         const float v1 = xp[n_embd + i] / (1.f + __expf(-gp[n_embd + i]));
         const float v2 = xp[2 * n_embd + i] / (1.f + __expf(-gp[2 * n_embd + i]));
         const float v3 = xp[3 * n_embd + i] / (1.f + __expf(-gp[3 * n_embd + i]));
         const float v = scale * ((v0 + v1) + (v2 + v3));
-        sm[i] = v;
+        sm[j] = v;
         mp[i] = v;
     }
     __syncthreads();
@@ -2250,23 +2256,25 @@ __global__ void k_hc_pre_quant(const float * __restrict__ x, const float * __res
     const int half = lane >> 5;
     const int el = lane & 31;
     const int nwave = nt / WAVE;
+    const int nb = chunk / QK8_0;
+    const int blkbase = sb * nb;
     int8_t * qr = qs + (size_t)t * (size_t)nblk * QK8_0;
     __half * dr = d + (size_t)t * (size_t)nblk;
-    for (int blk = wave * 2 + half; blk < nblk; blk += nwave * 2) {
-        const int off = blk * QK8_0 + el;
+    for (int b = wave * 2 + half; b < nb; b += nwave * 2) {
+        const int off = b * QK8_0 + el;
         const float v = sm[off];
         float amax = fabsf(v);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
         const float dd = amax / 127.f;
         const float rcp = dd != 0.f ? 1.f / dd : 0.f;
-        qr[off] = (int8_t)lrintf(v * rcp);
-        if (el == 0) dr[blk] = __float2half(dd);
+        qr[(size_t)(blkbase + b) * QK8_0 + el] = (int8_t)lrintf(v * rcp);
+        if (el == 0) dr[blkbase + b] = __float2half(dd);
     }
 }
 static inline void launch_hc_pre_quant(const float * x, const float * gate, float * mixed, int n_embd,
                                        float scale, int8_t * qs, __half * d, int ntok, hipStream_t s) {
-    k_hc_pre_quant<<<ntok, 1024, 0, s>>>(x, gate, mixed, n_embd, scale, qs, d, n_embd / QK8_0);
+    k_hc_pre_quant<<<dim3(16, ntok), 128, 0, s>>>(x, gate, mixed, n_embd, scale, qs, d, n_embd / QK8_0);
 }
 
 // R158: fused hc_tail + Q8 quantiser for `loh` (256 values, 8 blocks).  One 256-thread block a token:
@@ -2310,6 +2318,98 @@ __global__ void k_hc_tail_quant(const float * __restrict__ raw, float * __restri
 static inline void launch_hc_tail_quant(const float * raw, float * lo, float * inj, int n, int nhc,
                                         int8_t * qs, __half * d, int ntok, hipStream_t s) {
     k_hc_tail_quant<<<ntok, 256, 0, s>>>(raw, lo, inj, n, nhc, qs, d);
+}
+// R159: hc_attn_down / hc_ffn_down (260 x 8192 Q8) GEMV fused with the hc_tail sigmoid+Q8 pack in the
+// last block's epilogue.  Grid 65 blocks x 4 rows = 260 rows; each block stages the 256-block SoA
+// activation in shared (same as k_gemv_q8s_deep<1,true,1,1,64>), loads its four weight blocks first
+// (same order, same dot8_seq + scale arithmetic), writes raw[], then the last block runs exactly
+// k_hc_tail_quant's 256-value sigmoid and 8-block Q8 pack (reusing the shared staging buffer).  The
+// separate tail kernel (0.31 ms/token, 80 launches) disappears; `lo` and `inj` bytes are unchanged.
+__global__ void k_hc_down_tail_quant(const int8_t * __restrict__ Wq, const __half * __restrict__ Wd,
+                                     const int8_t * __restrict__ Aq, const __half * __restrict__ Ad,
+                                     float * __restrict__ raw, float * __restrict__ lo,
+                                     float * __restrict__ inj, int8_t * __restrict__ qs,
+                                     __half * __restrict__ d, int * __restrict__ ctr, int rows,
+                                     int nblk) {
+    __shared__ int4 s_alo[256];
+    __shared__ int4 s_ahi[256];
+    __shared__ float s_d[256];
+    __shared__ int is_last;
+    const int tid = (int)threadIdx.x;
+    const int wave = tid / WAVE;
+    const int lane = tid % WAVE;
+    if (tid < nblk) {
+        const int4 * ap = reinterpret_cast<const int4 *>(Aq) + 2 * tid;
+        s_alo[tid] = ap[0];
+        s_ahi[tid] = ap[1];
+        s_d[tid] = __half2float(Ad[tid]);
+    }
+    __syncthreads();
+    const int row = (int)blockIdx.x * 4 + wave;
+    if (row < rows) {
+        const int8_t * wrow = Wq + (size_t)row * (size_t)nblk * QK8_0;
+        const __half * drow = Wd + (size_t)row * (size_t)nblk;
+        const int4 * wp = reinterpret_cast<const int4 *>(wrow);
+        int4 pw0[4], pw1[4];
+        float pws[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int blk = lane + k * WAVE;
+            pw0[k] = wp[blk];
+            pw1[k] = wp[nblk + blk];
+            pws[k] = __half2float(drow[blk]);
+        }
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = lane + k * WAVE;
+            const int w[8] = {pw0[k].x, pw0[k].y, pw0[k].z, pw0[k].w,
+                              pw1[k].x, pw1[k].y, pw1[k].z, pw1[k].w};
+            const int4 a0 = s_alo[i], a1 = s_ahi[i];
+            const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            acc += pws[k] * s_d[i] * (float)dot8_seq(w, a);
+        }
+#pragma unroll
+        for (int off = WAVE / 2; off > 0; off >>= 1) acc += xor_bcast(acc, off);
+        if (lane == 0) raw[row] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const int done = atomicAdd(ctr, 1);
+        is_last = (done == (int)gridDim.x - 1);
+        if (is_last) *ctr = 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    float * sm = s_d;
+    for (int i = tid; i < 256; i += 256) {
+        const float v = raw[i] / 4.f;
+        const float lo_v = v / (1.f + expf(-v));
+        sm[i] = lo_v;
+        lo[i] = lo_v;
+    }
+    if (tid < 4) inj[tid] = raw[256 + tid] / 4.f;
+    __syncthreads();
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    const int blk = wave * 2 + half;
+    if (blk >= 8) return;
+    const float v = sm[blk * QK8_0 + el];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    qs[blk * QK8_0 + el] = (int8_t)lrintf(v * rcp);
+    if (el == 0) d[blk] = __float2half(dd);
+}
+static inline void launch_hc_down_tail_quant(const DT & W, const int8_t * Aq, const __half * Ad,
+                                             float * raw, float * lo, float * inj, int8_t * qs,
+                                             __half * d, int * ctr, hipStream_t s) {
+    k_hc_down_tail_quant<<<65, 256, 0, s>>>(W.q, W.d, Aq, Ad, raw, lo, inj, qs, d, ctr, W.rows,
+                                            W.nblk);
 }
 
 // R158: fused MoE combine + shared-expert add (+ optionally the hyper-connection post add).
@@ -2358,8 +2458,13 @@ __global__ void k_hc_norm_quant(const float * __restrict__ x, const float * __re
                                 float * __restrict__ out, int n_embd, float eps,
                                 int8_t * __restrict__ qs, __half * __restrict__ d, int nblk) {
     const int t = (int)blockIdx.y;
-    const int h = (int)blockIdx.x;
-    __shared__ float sm[2048];
+    // R159: 4 quant blocks per stream (16 blocks/token) instead of one; every subblock recomputes the
+    // same stream RMSNorm reduction (same 256-thread mapping) and writes only its 512 values/16 Q8
+    // blocks, so the bytes are unchanged and the norm is computed on 4 CUs in parallel.
+    const int hs = (int)blockIdx.x;
+    const int h = hs >> 2;
+    const int sb = hs & 3;
+    __shared__ float sm[512];
     __shared__ float red[32];
     const int tid = (int)threadIdx.x;
     const int lane = tid % WAVE;
@@ -2385,21 +2490,23 @@ __global__ void k_hc_norm_quant(const float * __restrict__ x, const float * __re
     __syncthreads();
     const float inv = rsqrtf(red[0] / (float)n_embd + eps);
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const float o = v[k] * inv * wp[tid + k * 256];
-        dst[tid + k * 256] = o;
-        sm[tid + k * 256] = o;
+    for (int kk = 0; kk < 2; ++kk) {
+        const int k = sb * 2 + kk;
+        const int idx = tid + k * 256;
+        const float o = v[k] * inv * wp[idx];
+        dst[idx] = o;
+        sm[tid + kk * 256] = o;
     }
     __syncthreads();
     const int wave = tid / WAVE;
     const int wlane = tid % WAVE;
     const int half = wlane >> 5;
     const int el = wlane & 31;
-    const int nblk_stream = n_embd / QK8_0;                 // 64
-    const int blkbase = h * nblk_stream;
+    const int nblk_chunk = 512 / QK8_0;                     // 16
+    const int blkbase = h * (n_embd / QK8_0) + sb * nblk_chunk;
     int8_t * qr = qs + (size_t)t * (size_t)nblk * QK8_0;
     __half * dr = d + (size_t)t * (size_t)nblk;
-    for (int b = wave * 2 + half; b < nblk_stream; b += nw * 2) {
+    for (int b = wave * 2 + half; b < nblk_chunk; b += nw * 2) {
         const int off = b * QK8_0 + el;
         const float val = sm[off];
         float amax = fabsf(val);
@@ -2413,7 +2520,7 @@ __global__ void k_hc_norm_quant(const float * __restrict__ x, const float * __re
 }
 static inline void launch_hc_norm_quant(const float * x, const float * w, float * out, int n_embd,
                                         hipStream_t s, float eps, int8_t * qs, __half * d, int ntok) {
-    k_hc_norm_quant<<<dim3(4, ntok), 256, 0, s>>>(x, w, out, n_embd, eps, qs, d, (4 * n_embd) / QK8_0);
+    k_hc_norm_quant<<<dim3(16, ntok), 256, 0, s>>>(x, w, out, n_embd, eps, qs, d, (4 * n_embd) / QK8_0);
 }
 
 // R158: fused hc_post + the FFN half's hc_norm + Q8 pack.  One 256-thread block per stream (like
@@ -2427,8 +2534,10 @@ __global__ void k_hc_post_norm_quant(const float * __restrict__ block_out,
                                      int n_embd, float eps, int8_t * __restrict__ qs, __half * __restrict__ d,
                                      int nblk) {
     const int t = (int)blockIdx.y;
-    const int h = (int)blockIdx.x;
-    __shared__ float sm[2048];
+    const int hs = (int)blockIdx.x;
+    const int h = hs >> 2;
+    const int sb = hs & 3;
+    __shared__ float sm[512];
     __shared__ float red[32];
     const int tid = (int)threadIdx.x;
     const int lane = tid % WAVE;
@@ -2445,8 +2554,7 @@ __global__ void k_hc_post_norm_quant(const float * __restrict__ block_out,
     for (int k = 0; k < 8; ++k) {
         const int idx = tid + k * 256;
         const float cv = rp[idx] + bo[idx] * wv;
-        cp[idx] = cv;
-        sm[idx] = cv;
+        if ((k >> 1) == sb) cp[idx] = cv;
         v[k] = cv;
         ssum += cv * cv;
     }
@@ -2462,22 +2570,23 @@ __global__ void k_hc_post_norm_quant(const float * __restrict__ block_out,
     const float inv = rsqrtf(red[0] / (float)n_embd + eps);
     float * xp = xn + (size_t)t * dim + (size_t)h * n_embd;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
+    for (int kk = 0; kk < 2; ++kk) {
+        const int k = sb * 2 + kk;
         const int idx = tid + k * 256;
         const float o = v[k] * inv * wp[idx];
         xp[idx] = o;
-        sm[idx] = o;
+        sm[tid + kk * 256] = o;
     }
     __syncthreads();
     const int wave = tid / WAVE;
     const int wlane = tid % WAVE;
     const int half = wlane >> 5;
     const int el = wlane & 31;
-    const int nblk_stream = n_embd / QK8_0;
-    const int blkbase = h * nblk_stream;
+    const int nblk_chunk = 512 / QK8_0;
+    const int blkbase = h * (n_embd / QK8_0) + sb * nblk_chunk;
     int8_t * qr = qs + (size_t)t * (size_t)nblk * QK8_0;
     __half * dr = d + (size_t)t * (size_t)nblk;
-    for (int b = wave * 2 + half; b < nblk_stream; b += nw * 2) {
+    for (int b = wave * 2 + half; b < nblk_chunk; b += nw * 2) {
         const int off = b * QK8_0 + el;
         const float val = sm[off];
         float amax = fabsf(val);
@@ -2493,7 +2602,7 @@ static inline void launch_hc_post_norm_quant(const float * block_out, const floa
                                              const float * inject, float * cur, const float * w,
                                              float * xn, int n_embd, hipStream_t s, float eps,
                                              int8_t * qs, __half * d, int ntok) {
-    k_hc_post_norm_quant<<<dim3(4, ntok), 256, 0, s>>>(
+    k_hc_post_norm_quant<<<dim3(16, ntok), 256, 0, s>>>(
         block_out, residual, inject, cur, w, xn, n_embd, eps, qs, d, (4 * n_embd) / QK8_0);
 }
 
@@ -2921,11 +3030,13 @@ static void hybrid_gather(Block & b, hipStream_t s) {
 // in a loop is the same arithmetic the single-token path runs.
 static void ffn_moe_device(Block & b, hipStream_t s, const float * shared = nullptr,
                            const float * coef = nullptr, const float * residual = nullptr,
-                           const float * inject = nullptr, float * xout = nullptr) {
+                           const float * inject = nullptr, float * xout = nullptr,
+                           bool setup_done = false) {
     const int DN = FF / QK8_0;                    // the routed experts' down-projection blocks
     if (!g_dev_ffn_ok) hybrid_gather(b, s);                    // R102: only the misses are uploaded
-    launch_moe_setup(g_logits, g_assign, g_d_slot[(size_t)b.il], g_d_as_a, g_d_as_b, g_d_wo, NEXP,
-                     KTOP, s);
+    if (!setup_done)
+        launch_moe_setup(g_logits, g_assign, g_d_slot[(size_t)b.il], g_d_as_a, g_d_as_b, g_d_wo, NEXP,
+                         KTOP, s);
     if (g_sort_dbg) {                                        // R124 probe: sort by slot, wrong output
         k_sort_dbg<<<1, 256, 0, s>>>(g_d_as_a, KTOP * g_nb);
         k_sort_dbg<<<1, 256, 0, s>>>(g_d_as_b, KTOP * g_nb);
@@ -2962,18 +3073,24 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         if (!g_dev_res) upv(cur.data(), g_cur, sizeof(float) * cur.size());
         launch_hc_norm_quant(g_cur, b.hc_ffn_norm, g_xn, NEMBD, s, EPS, g_aq, g_ad, 1);
     }
-    gemv_dev(b.hc_ffn_down, g_aq, g_ad, g_raw, s);          // 260 rows
-    if (g_device_mixer) {
-        // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
-        launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+    if (g_device_mixer && b.hc_ffn_down.rows == 260 && b.hc_ffn_down.nblk == 256) {
+        // R159: hc_down GEMV + hc_tail + Q8 pack, one launch (65 blocks, last block does the tail).
+        launch_hc_down_tail_quant(b.hc_ffn_down, g_aq, g_ad, g_raw, g_loh, g_inj, g_aq, g_ad,
+                                  g_hc_ctr, s);
     } else {
-        HIPCHK(hipStreamSynchronize(s));
-        const auto rawh = down(g_raw, 260);
-        std::vector<float> lo, inj;
-        hc_tail(rawh, lo, inj);
-        upv(inj.data(), g_inj, sizeof(float) * inj.size());
-        upv(lo.data(), g_loh, sizeof(float) * lo.size());
-        pack_dev(g_loh, 256, 0, s);
+        gemv_dev(b.hc_ffn_down, g_aq, g_ad, g_raw, s);          // 260 rows
+        if (g_device_mixer) {
+            // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
+            launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+        } else {
+            HIPCHK(hipStreamSynchronize(s));
+            const auto rawh = down(g_raw, 260);
+            std::vector<float> lo, inj;
+            hc_tail(rawh, lo, inj);
+            upv(inj.data(), g_inj, sizeof(float) * inj.size());
+            upv(lo.data(), g_loh, sizeof(float) * lo.size());
+            pack_dev(g_loh, 256, 0, s);
+        }
     }
     gemv_dev(b.hc_ffn_up, g_aq, g_ad, g_gate, s);
     launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
@@ -3001,7 +3118,12 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         gemv_multi1<3>(wj, g_aq, g_ad, oj, s);
         launch_gemv_f32(b.router_f32, g_mixed, g_logits, b.router_rows, NEMBD, s);   // no round trip
     }
-    launch_router_topk(g_logits, g_assign, g_rweight, NEXP, KTOP, 1, s);
+    const bool fused_topk_setup = dev_chain && g_dev_ffn_ok;
+    if (fused_topk_setup)
+        launch_router_topk_setup(g_logits, g_assign, g_rweight, g_d_slot[(size_t)b.il], g_d_as_a,
+                                 g_d_as_b, g_d_wo, NEXP, KTOP, s);
+    else
+        launch_router_topk(g_logits, g_assign, g_rweight, NEXP, KTOP, 1, s);
     if (!g_dev_ffn_ok) HIPCHK(hipStreamSynchronize(s));       // the host reads the picks below
     ph_end(5);
     ph_begin(3);
@@ -3014,10 +3136,10 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         if (g_dev_sh) {
             launch_moe_swiglu_quant(g_sh3, g_sh3 + FF, g_aq2, g_ad2, 1, FF / QK8_0, s);
             gemv_dev(b.sh_down, g_aq2, g_ad2, g_she, s);
-            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, g_xout);
+            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, g_xout, fused_topk_setup);
             post_fused = true;
         } else {
-            ffn_moe_device(b, s);
+            ffn_moe_device(b, s, nullptr, nullptr, nullptr, nullptr, nullptr, fused_topk_setup);
         }
         ph_end(3);
     }
@@ -3457,6 +3579,218 @@ static void ffn_half_b(Block & b, hipStream_t s) {
     g_dev_x_valid = true;
 }
 
+// ---------------------------------------------------------------- R159 fused tail packs
+// GDN gated RMSNorm + Q8 pack: the launch_gdn_norm_gate<128> wave mapping (one wave64 per value head,
+// two values per lane) also quantises the head's four 32-value blocks (lanes 0..15 / 16..31 / ...)
+// with the same amax/127 + lrintf arithmetic as launch_quant_q8.  Removes the separate quant launch.
+template <int HEADDIM>
+__global__ void k_gdn_norm_gate_quant(const float * __restrict__ o, const float * __restrict__ z,
+                                      const float * __restrict__ w, float * __restrict__ y, float eps,
+                                      int ostride, int zstride, int nblk, int8_t * __restrict__ qs,
+                                      __half * __restrict__ d) {
+    const int h = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    constexpr int PER = HEADDIM / WAVE;
+    const size_t base = (size_t)h * HEADDIM;
+    const float * op = o + (size_t)t * (size_t)ostride;
+    float * yp = y + (size_t)t * (size_t)ostride;
+    const float * zp = z + (size_t)t * (size_t)zstride;
+    float a[PER];
+#pragma unroll
+    for (int i = 0; i < PER; ++i) a[i] = op[base + lane * PER + i];
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) s += a[i] * a[i];
+    s = wave_sum(s, lane);
+    const float rms = sqrtf(s / (float)HEADDIM + eps);
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const int j = lane * PER + i;
+        const float v = (a[i] / rms) * w[j] * (1.f / (1.f + __expf(-zp[base + j])));
+        yp[base + j] = v;
+        a[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int blk = h * (HEADDIM / QK8_0) + lane / 16;
+    int8_t * qr = qs + (size_t)t * (size_t)nblk * QK8_0;
+    __half * dr = d + (size_t)t * (size_t)nblk;
+    const int offblk = (lane % 16) * PER;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) qr[(size_t)blk * QK8_0 + offblk + i] = (int8_t)lrintf(a[i] * rcp);
+    if (lane % 16 == 0) dr[blk] = __float2half(dd);
+}
+static inline void launch_gdn_norm_gate_quant(const float * o, const float * z, const float * w,
+                                              float * y, int n_v_heads, hipStream_t s, float eps,
+                                              int ntok, int ostride, int zstride, int8_t * qs,
+                                              __half * d) {
+    const int nblk = (n_v_heads * 128) / QK8_0;
+    k_gdn_norm_gate_quant<128><<<dim3(n_v_heads, ntok), WAVE, 0, s>>>(
+        o, z, w, y, eps, ostride, zstride, nblk, qs, d);
+}
+
+// attn output gate + Q8 pack: one 64-thread block per 64 values (two 32-value Q8 blocks, one a half
+// wave); same `pre/(1+expf(-gate))` and same amax/127 + lrintf bytes as k_attn_gate + k_quant_q8_soa.
+__global__ void k_attn_gate_quant(const float * __restrict__ pre, const float * __restrict__ gate,
+                                  float * __restrict__ out, int8_t * __restrict__ qs,
+                                  __half * __restrict__ d, int n, int nblk) {
+    const int t = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int i = (int)blockIdx.x * 64 + lane;
+    const float v = i < n ? pre[(size_t)t * n + i] * (1.f / (1.f + __expf(-gate[(size_t)t * n + i]))) : 0.f;
+    if (i < n) out[(size_t)t * n + i] = v;
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int blk = (int)blockIdx.x * 2 + half;
+    if (blk >= nblk) return;
+    qs[(size_t)t * nblk * QK8_0 + (size_t)blk * QK8_0 + el] = (int8_t)lrintf(v * rcp);
+    if (el == 0) d[(size_t)t * nblk + blk] = __float2half(dd);
+}
+static inline void launch_attn_gate_quant(const float * pre, const float * gate, float * out,
+                                          int8_t * qs, __half * d, int n, int ntok, hipStream_t s) {
+    k_attn_gate_quant<<<dim3((n + 63) / 64, ntok), 64, 0, s>>>(pre, gate, out, qs, d, n, n / QK8_0);
+}
+
+// Hadamard64 + Q8 pack: the same wave64 butterfly, then the two 32-value blocks it produced are
+// quantised by the two half waves; the input is still written back in place exactly as before.
+__global__ void k_hadamard64_quant(float * __restrict__ x, int8_t * __restrict__ qs,
+                                   __half * __restrict__ d) {
+    const int lane = (int)threadIdx.x;
+    float * v = x + (size_t)blockIdx.x * 64;
+    float y = v[lane];
+#pragma unroll
+    for (int s = 1; s < 64; s *= 2) {
+        const float o = __shfl_xor(y, s);
+        y = (lane & s) ? (o - y) : (y + o);
+    }
+    const float val = y * 0.125f;
+    v[lane] = val;
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int blk = (int)blockIdx.x * 2 + half;
+    qs[(size_t)blk * QK8_0 + el] = (int8_t)lrintf(val * rcp);
+    if (el == 0) d[blk] = __float2half(dd);
+}
+static inline void launch_hadamard64_quant(float * x, int8_t * qs, __half * d, int n_values,
+                                           hipStream_t s) {
+    k_hadamard64_quant<<<n_values / 64, 64, 0, s>>>(x, qs, d);
+}
+
+// R159: head RMSNorm + the partial NEOX rope (ROT=64 -> first 64 dims, 32 pairs) in one wave per
+// (token, head).  Norm sum, rsqrtf, `src*inv*w`, theta recurrence and rotation arithmetic are exactly
+// k_head_rmsnorm then k_rope_neox; the pair (j, j+32) is exchanged with one `__shfl_xor(..., 32)` so
+// no intermediate global write of the 64 rotated values is needed.
+__global__ void k_head_rmsnorm_rope(const float * __restrict__ x, const float * __restrict__ w,
+                                    float * __restrict__ out, int n_heads, int D, int ntokens,
+                                    int pos0, float freq_base, int pos_step, float eps, int n_dims) {
+    const int t = (int)blockIdx.x / n_heads;
+    if (t >= ntokens) return;
+    const int h = (int)blockIdx.x % n_heads;
+    const int lane = (int)threadIdx.x % WAVE;
+    const int KK = D / WAVE;
+    const float * src = x + ((size_t)t * n_heads + h) * D;
+    float * dst = out + ((size_t)t * n_heads + h) * D;
+    float v[KK];
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const float xv = src[lane + k * WAVE];
+        s += xv * xv;
+    }
+    s = wave_sum(s, lane);
+    const float inv = rsqrtf(s / (float)D + eps);
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const int i = lane + k * WAVE;
+        v[k] = src[i] * inv * w[i];
+    }
+    const float partner = __shfl_xor(v[0], 32);
+    const int half = n_dims / 2;
+    if (lane < half && n_dims == 64) {
+        const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+        float theta = (float)(pos0 + pos_step * t);
+        for (int i = 0; i < lane; ++i) theta *= theta_scale;
+        const float c = cosf(theta), sn = sinf(theta);
+        const float x0 = v[0], x1 = partner;
+        dst[lane] = x0 * c - x1 * sn;
+        dst[lane + half] = x0 * sn + x1 * c;
+    }
+#pragma unroll
+    for (int k = 1; k < KK; ++k) dst[lane + k * WAVE] = v[k];
+}
+static inline void launch_head_rmsnorm_rope(const float * x, const float * w, float * out,
+                                            int n_heads, int D, int ntokens, int pos0,
+                                            float freq_base, hipStream_t s, int pos_step = 1,
+                                            float eps = 1e-6f, int n_dims = 64) {
+    k_head_rmsnorm_rope<<<n_heads * ntokens, WAVE, 0, s>>>(x, w, out, n_heads, D, ntokens, pos0,
+                                                           freq_base, pos_step, eps, n_dims);
+}
+
+// R159: GDN conv1d+silu, the q/k L2 norms (q/k blocks each cover exactly two 128-wide heads) and the
+// gate/beta recurrence scalars (one extra block) in a single grid of 33 blocks.  The conv block's
+// shared copy of its 256 outputs lets the two q/k heads normalise with exactly k_gdn_qk_norm's
+// wave_sum order, and the extra block runs k_gdn_gate_beta's 32-thread formulas unchanged.
+__global__ void k_gdn_conv_qk_gate(const float * __restrict__ st, float * __restrict__ st_out,
+                                   const float * __restrict__ kern, const float * __restrict__ x,
+                                   float * __restrict__ y, int channels, int ck, int n_k_heads,
+                                   float * __restrict__ gate, float * __restrict__ beta,
+                                   const float * __restrict__ ssm_a, const float * __restrict__ ssm_dt,
+                                   const float * __restrict__ alpha, const float * __restrict__ beta_in,
+                                   int n_v_heads, float eps) {
+    __shared__ float sy[256];
+    const int tid = (int)threadIdx.x;
+    const int conv_blocks = (channels + 255) / 256;
+    if ((int)blockIdx.x == conv_blocks) {
+        if (tid < n_v_heads) {
+            const float a = alpha[tid] + ssm_dt[tid];
+            const float sp = a > 20.f ? a : __logf(1.f + __expf(a));
+            gate[tid] = ssm_a[tid] * sp;
+            beta[tid] = 1.f / (1.f + __expf(-beta_in[tid]));
+        }
+        return;
+    }
+    const int c = (int)blockIdx.x * (int)blockDim.x + tid;
+    if (c < channels) {
+        float acc = 0.f;
+        for (int t = 0; t < ck - 1; ++t) acc += kern[c * ck + t] * st[t * channels + c];
+        acc += kern[c * ck + ck - 1] * x[c];
+        const float val = acc / (1.f + __expf(-acc));
+        y[c] = val;
+        sy[tid] = val;
+        for (int t = 0; t + 2 < ck; ++t) st_out[t * channels + c] = st[(t + 1) * channels + c];
+        st_out[(ck - 2) * channels + c] = x[c];
+    }
+    __syncthreads();
+    const int wave = tid / WAVE;
+    if ((int)blockIdx.x < n_k_heads && wave < 2) {
+        const int h = (int)blockIdx.x * 2 + wave;
+        const int lane = tid % WAVE;
+        float * p = y + (size_t)h * 128;
+        const float a0 = sy[wave * 128 + lane * 2];
+        const float a1 = sy[wave * 128 + lane * 2 + 1];
+        float s = a0 * a0 + a1 * a1;
+        s = wave_sum(s, lane);
+        const float inv = 1.f / sqrtf(s + eps);
+        p[lane * 2] = a0 * inv;
+        p[lane * 2 + 1] = a1 * inv;
+    }
+}
+
 // ---------------------------------------------------------------- the recurrent block (30 of 40)
 
 static std::vector<float> gdn_block(Block & b, State & S, const std::vector<float> & xin, int t,
@@ -3464,18 +3798,23 @@ static std::vector<float> gdn_block(Block & b, State & S, const std::vector<floa
     if (!(g_dev_res && g_dev_x_valid)) upv(xin.data(), g_x, sizeof(float) * xin.size());
     launch_hc_norm_quant(g_x, b.hc_attn_norm, g_xn, NEMBD, s, EPS, g_aq, g_ad, 1);
     trace_cmp_dev("hc_norm-0", g_xn, DIM, trace_token, s);
-    gemv_dev(b.hc_attn_down, g_aq, g_ad, g_raw, s);
-    if (g_device_mixer) {
-        // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
-        launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+    if (g_device_mixer && b.hc_attn_down.rows == 260 && b.hc_attn_down.nblk == 256) {
+        launch_hc_down_tail_quant(b.hc_attn_down, g_aq, g_ad, g_raw, g_loh, g_inj, g_aq, g_ad,
+                                  g_hc_ctr, s);
     } else {
-        HIPCHK(hipStreamSynchronize(s));
-        const auto rawh = down(g_raw, 260);
-        std::vector<float> lo, inj;
-        hc_tail(rawh, lo, inj);
-        upv(inj.data(), g_inj, sizeof(float) * inj.size());
-        upv(lo.data(), g_loh, sizeof(float) * lo.size());
-        pack_dev(g_loh, 256, 0, s);
+        gemv_dev(b.hc_attn_down, g_aq, g_ad, g_raw, s);
+        if (g_device_mixer) {
+            // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
+            launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+        } else {
+            HIPCHK(hipStreamSynchronize(s));
+            const auto rawh = down(g_raw, 260);
+            std::vector<float> lo, inj;
+            hc_tail(rawh, lo, inj);
+            upv(inj.data(), g_inj, sizeof(float) * inj.size());
+            upv(lo.data(), g_loh, sizeof(float) * lo.size());
+            pack_dev(g_loh, 256, 0, s);
+        }
     }
     gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
     launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
@@ -3491,13 +3830,13 @@ static std::vector<float> gdn_block(Block & b, State & S, const std::vector<floa
         HIPCHK(hipStreamSynchronize(s));
         trace_cmp("linear_attn_qkvz-0", down(g_qkvz, D.qkvz_rows()), trace_block);
     }
-    launch_gdn_conv(S.cst[S.cur], S.cst[1 - S.cur], b.conv1d, g_qkvz, g_qkv, D.conv_channels(), D.conv_k, s);
-    launch_gdn_qk_norm(g_qkv, D.n_k_heads, s);
-    launch_gdn_gate_beta(g_gs, g_bs, b.ssm_a, b.ssm_dt, g_ba + D.n_v_heads, g_ba, D.n_v_heads, s);
+    k_gdn_conv_qk_gate<<<(D.conv_channels() + 255) / 256 + 1, 256, 0, s>>>(
+        S.cst[S.cur], S.cst[1 - S.cur], b.conv1d, g_qkvz, g_qkv, D.conv_channels(), D.conv_k,
+        D.n_k_heads, g_gs, g_bs, b.ssm_a, b.ssm_dt, g_ba + D.n_v_heads, g_ba, D.n_v_heads, 1e-6f);
     launch_gdn_step(S.ssm, g_qkv, g_qkv + D.key_dim(), g_qkv + 2 * D.key_dim(), g_gs, g_bs, g_o,
                     D.n_v_heads, D.n_k_heads, s);
-    launch_gdn_norm_gate(g_o, g_qkvz + D.z_offset(), b.ssm_norm, g_fin, D.n_v_heads, s);
-    pack_dev(g_fin, D.inner, 0, s);
+    launch_gdn_norm_gate_quant(g_o, g_qkvz + D.z_offset(), b.ssm_norm, g_fin, D.n_v_heads, s, 1e-6f,
+                               1, D.inner, D.qkvz_rows(), g_aq, g_ad);
     trace_cmp_dev("final_output-0", g_fin, D.inner, trace_token, s);
     gemv_dev(b.ssm_out, g_aq, g_ad, g_attn, s);
     trace_cmp_dev("linear_attn_out-0", g_attn, NEMBD, trace_token, s);
@@ -3697,8 +4036,8 @@ static void idx_update_prefill(Block & b, State & S, const float * raw, int n, i
         const int nb = n / 4, b0 = tpos / 4;
         const int grid = (nb * 128 + 255) / 256;
         k_idx_pool_avg4<<<grid, 256, 0, s>>>(raw, g_idx_ptmp, nb);
-        launch_head_rmsnorm(g_idx_ptmp, b.ik_norm, g_idx_ptmp2, 1, 128, nb, s);
-        launch_rope_neox(g_idx_ptmp2, 1, 128, ROT, nb, tpos, ROPE_BASE, s, 4);
+        launch_head_rmsnorm_rope(g_idx_ptmp, b.ik_norm, g_idx_ptmp2, 1, 128, nb, tpos, ROPE_BASE,
+                                 s, 4, 1e-6f, ROT);
         k_f32_to_half_cvt<<<grid, 256, 0, s>>>(g_idx_ptmp2, S.ik_pool + (size_t)b0 * 128, nb * 128);
     }
 }
@@ -3706,8 +4045,8 @@ static void idx_update_one(Block & b, State & S, const float * raw, int pos, hip
     k_idx_ring_put<<<1, 128, 0, s>>>(S.ik_ring, raw, 1, pos);
     if (pos >= 3 && (pos & 3) == 3) {
         k_idx_pool_avg4<<<1, 256, 0, s>>>(S.ik_ring, g_idx_ptmp, 1);
-        launch_head_rmsnorm(g_idx_ptmp, b.ik_norm, g_idx_ptmp2, 1, 128, 1, s);
-        launch_rope_neox(g_idx_ptmp2, 1, 128, ROT, 1, pos - 3, ROPE_BASE, s, 4);
+        launch_head_rmsnorm_rope(g_idx_ptmp, b.ik_norm, g_idx_ptmp2, 1, 128, 1, pos - 3,
+                                 ROPE_BASE, s, 4, 1e-6f, ROT);
         k_f32_to_half_cvt<<<1, 256, 0, s>>>(g_idx_ptmp2, S.ik_pool + (size_t)(pos / 4) * 128, 128);
     }
 }
@@ -3718,18 +4057,23 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
                                      hipStream_t s, int * topk_out) {
     if (!(g_dev_res && g_dev_x_valid)) upv(xin.data(), g_x, sizeof(float) * xin.size());
     launch_hc_norm_quant(g_x, b.hc_attn_norm, g_xn, NEMBD, s, EPS, g_aq, g_ad, 1);
-    gemv_dev(b.hc_attn_down, g_aq, g_ad, g_raw, s);
-    if (g_device_mixer) {
-        // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
-        launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+    if (g_device_mixer && b.hc_attn_down.rows == 260 && b.hc_attn_down.nblk == 256) {
+        launch_hc_down_tail_quant(b.hc_attn_down, g_aq, g_ad, g_raw, g_loh, g_inj, g_aq, g_ad,
+                                  g_hc_ctr, s);
     } else {
-        HIPCHK(hipStreamSynchronize(s));
-        const auto rawh = down(g_raw, 260);
-        std::vector<float> lo, inj;
-        hc_tail(rawh, lo, inj);
-        upv(inj.data(), g_inj, sizeof(float) * inj.size());
-        upv(lo.data(), g_loh, sizeof(float) * lo.size());
-        pack_dev(g_loh, 256, 0, s);
+        gemv_dev(b.hc_attn_down, g_aq, g_ad, g_raw, s);
+        if (g_device_mixer) {
+            // R158: hc_tail + Q8 pack fused (the quantiser reads shared lo instead of global).
+            launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+        } else {
+            HIPCHK(hipStreamSynchronize(s));
+            const auto rawh = down(g_raw, 260);
+            std::vector<float> lo, inj;
+            hc_tail(rawh, lo, inj);
+            upv(inj.data(), g_inj, sizeof(float) * inj.size());
+            upv(lo.data(), g_loh, sizeof(float) * lo.size());
+            pack_dev(g_loh, 256, 0, s);
+        }
     }
     gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
     launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
@@ -3738,8 +4082,7 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         const DT * wj[4] = {&b.wk, &b.wv, &b.iq, &b.ik};
         float * oj[4] = {g_kf, g_vf, g_iq, g_ik};
         gemv_multi1<4>(wj, g_aq, g_ad, oj, s);
-        launch_head_rmsnorm(g_iq, b.iq_norm, g_iqn, 4, 128, 1, s);
-        launch_rope_neox(g_iqn, 4, 128, ROT, 1, t, ROPE_BASE, s);
+        launch_head_rmsnorm_rope(g_iq, b.iq_norm, g_iqn, 4, 128, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
         idx_update_one(b, S, g_ik, t, s);
     } else {
         const DT * wj[2] = {&b.wk, &b.wv};
@@ -3748,10 +4091,8 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
     }
     // R104: the split is a kernel, not a 64 KB round trip -- no sync, no copy, no host loop
     launch_qg_split(g_qg, g_qr, g_attn_gate, G4, QD, s);
-    launch_head_rmsnorm(g_qr, b.q_norm, g_qnr, NQH, QD, 1, s);
-    launch_rope_neox(g_qnr, NQH, QD, ROT, 1, t, ROPE_BASE, s);
-    launch_head_rmsnorm(g_kf, b.k_norm, g_knr, NKVH, QD, 1, s);
-    launch_rope_neox(g_knr, NKVH, QD, ROT, 1, t, ROPE_BASE, s);
+    launch_head_rmsnorm_rope(g_qr, b.q_norm, g_qnr, NQH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
+    launch_head_rmsnorm_rope(g_kf, b.k_norm, g_knr, NKVH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
     launch_hadamard64(g_knr, NKVH * QD, s);          // the cell's rotation (R75/R76)
     launch_hadamard64(g_vf, NKVH * QD, s);
     {   // the cell -- R104: one job by value, so no allocation, no upload and no sync around it
@@ -3770,8 +4111,7 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         // device now -- they were a D2H copy, a host double-precision butterfly, a host pack and two H2D
         // copies, all behind a `hipStreamSynchronize`, once per token per attention layer.  The kernel's
         // fp32 butterfly agrees with the host reference to 4.8e-07 (R76), so this arm is checked by KL.
-        launch_hadamard64(g_qnr, G4, s);
-        launch_quant_q8(g_qnr, g_aq2, g_ad2, G4 / QK8_0, 1, s);
+        launch_hadamard64_quant(g_qnr, g_aq2, g_ad2, G4, s);
         // the split count is chosen from the cells this query actually reads, not from the cache's
         // capacity: at ten cells the 4-way split reproduces the harness's KL to the digit (9.127e-03)
         // and 16 splits -- 16 partial sums, most of them nearly empty, each rounded into ps/pacc --
@@ -3804,8 +4144,7 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
     }
     // R116: the output gate is the q GEMV's second half, on the device, so the whole attention block is
     // issued on the stream with no round trip and no sync (it had one sync and five copies a token).
-    launch_attn_gate(g_pre, g_attn_gate, g_gated, G4, s);
-    pack_dev(g_gated, G4, 0, s);
+    launch_attn_gate_quant(g_pre, g_attn_gate, g_gated, g_aq, g_ad, G4, 1, s);
     gemv_dev(b.wo, g_aq, g_ad, g_attn, s);           // hc_post reads g_attn on the same stream: no sync
     if (g_dev_res) return ffn_half(b, std::vector<float>(), topk_out, s, g_attn);
     launch_hc_post(g_attn, g_x, g_inj, g_cur, NEMBD, s);
@@ -3934,10 +4273,10 @@ static void gdn_block_b(Block & b, int il, hipStream_t s) {
                             D.n_v_heads, D.n_k_heads, s);
         }
     }
-    launch_gdn_norm_gate(bs[0].o, bs[0].qkvz + D.z_offset(), b.ssm_norm, bs[0].fin, D.n_v_heads, s,
-                         1e-6f, g_nb, D.inner, D.qkvz_rows());
+    launch_gdn_norm_gate_quant(bs[0].o, bs[0].qkvz + D.z_offset(), b.ssm_norm, bs[0].fin,
+                               D.n_v_heads, s, 1e-6f, g_nb, D.inner, D.qkvz_rows(), bs[0].aq,
+                               bs[0].ad);
     trace_cmp_dev("final_output-0", bs[0].fin, D.inner, 0, s);
-    launch_quant_q8(bs[0].fin, bs[0].aq, bs[0].ad, D.inner / QK8_0, g_nb, s);
     gemv_b(b.ssm_out, bs[0].aq, bs[0].ad, bs[0].attn, s);
     ph_end(0);
     launch_hc_post(bs[0].attn, bs[0].x, bs[0].inj, bs[0].cur, NEMBD, s, g_nb);
@@ -4026,8 +4365,7 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
     }
     launch_hadamard64(bs[0].knr, g_nb * NKVH * QD, s);      // the stacks are contiguous, so 8 tokens is
     launch_hadamard64(bs[0].vf, g_nb * NKVH * QD, s);       // one call over 8x the values
-    launch_hadamard64(bs[0].qnr, g_nb * G4, s);
-    launch_quant_q8(bs[0].qnr, bs[0].woq, bs[0].wod, G4 / QK8_0, g_nb, s);   // the chunk's q8 queries
+    launch_hadamard64_quant(bs[0].qnr, bs[0].woq, bs[0].wod, g_nb * G4, s);
     {
         // the cell writes: one job a token, all in one launch.  Every slot shares `cap` in both paths
         // (the batch allocates one capacity for the run), and the per-token pointers are in the job.
@@ -4224,8 +4562,8 @@ static void attn_block_b(Block & b, int il, int tpos, hipStream_t s) {
     }
     if (g_attn_stack && g_nb > 1) {
         launch_hadamard64(bs[0].pre, g_nb * G4, s);
-        launch_attn_gate(bs[0].pre, bs[0].attn_gate, bs[0].gated, g_nb * G4, s);   // R116: device gate
-        launch_quant_q8(bs[0].gated, bs[0].woq, bs[0].wod, G4 / QK8_0, g_nb, s);
+        launch_attn_gate_quant(bs[0].pre, bs[0].attn_gate, bs[0].gated, bs[0].woq, bs[0].wod,
+                               G4, g_nb, s);
     } else {
         for (int t = 0; t < g_nb; ++t) {
             bind_slot(t);

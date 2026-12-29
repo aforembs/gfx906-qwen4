@@ -291,7 +291,7 @@ void k_gemv_moe_union_iq4nl(const iq4nl_block * __restrict__ W, const int8_t * _
 // 64-lane form leaves 69% of every wave idle and the down-projection is half of an expert's
 // bytes (0.92 of 1.87 MB in blk.0 of the real file, R21).
 inline dim3 iq_union_grid(int rows, int nassign, int lpr) {
-    return dim3(moe_union_bx(rows, nassign), nassign);   // R120: see q8.hpp
+    return dim3(moe_union_bx(rows, nassign, 4, 256 / lpr), nassign);   // R120/R159: see q8.hpp
 }
 
 template <int DECODE = 1>

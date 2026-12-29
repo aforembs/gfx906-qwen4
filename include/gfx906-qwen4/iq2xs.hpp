@@ -575,7 +575,7 @@ inline void launch_gemv_moe_union_iq2xs_arm(const void * W, const void * Aq, con
                                             float * out, const int2 * assign, int rows, int nblk,
                                             int nassign, hipStream_t s,
                                             const uint8_t * scl = nullptr) {
-    const dim3 grid(moe_union_bx(rows, nassign), nassign);   // R120: see q8.hpp
+    const dim3 grid(moe_union_bx(rows, nassign, 4, 256 / LPR), nassign);   // R120/R159: see q8.hpp
     k_gemv_moe_union_iq2xs<SLOTS, LPR, BLK, GS, ABL, SOA, SPLIT><<<grid, 256, 0, s>>>(
         (const BLK *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk, scl);
 }

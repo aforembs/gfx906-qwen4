@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R158);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R159);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R158)
+## Status (R159)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -23,15 +23,20 @@ not yet implemented in this qwen4exp runner.
   **234560-token prompt** at ctx 262144 completed in 643.4 s = **365 tok/s**.
   R158: fused producer+packs and single-token `gemv_multi1`/combine+shared
   fusions raise 4K p2100 decode **58.7 -> 66.6 tok/s** and chunk-64 prefill
-  **732 -> 770 tok/s**; a **236625-token prompt** at ctx 262144 now prefills
-  in **604.2 s = 392 tok/s** and decodes **64.5 tok/s** (median 15.52 ms/token),
-  within ~0.5 ms of 4K; chunk 64/128/256 logits remain bit-identical.
+  **732 -> 770 tok/s**.  R159 (decode latency pass): attention prefetch/grid,
+  router bitonic top-k, deep-GEMV dispatch, `moe_union_bx` grid cap,
+  producer→Q8-pack fusions and QSA histogram/parallel suffix raise 4K p2100
+  decode **66.5 -> ~82-83 tok/s** (median 14.76 -> ~12.0 ms/token) and the
+  **236625-token prompt** at ctx 262144 now prefills in **491.3 s = 482 tok/s**
+  and decodes **77.1 tok/s** (median 12.95 ms/token); chunk 64/128/256 logits
+  remain bit-identical.
 - **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
   tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
-  direct-mapped hot cache of QSA-selected blocks.  **~65-67 tok/s** single-seq
-  at 4K-256K (R158 66.6 at 4K, 66.9 ctx 8192, 64.5 on the 236K prompt; R154's
-  pre-R156 236K number was 45.2), **114.1 tok/s aggregate** batch 4 p1820
-  ctx 256K, **106.8 tok/s aggregate** batch 2 fox ctx 256K (was 35.2).  Host-KV
+  direct-mapped hot cache of QSA-selected blocks.  **~77-83 tok/s** single-seq
+  at 4K-256K (R159 ~82-83 at 4K, 82.0 ctx 8192, 77.1 on the 236K prompt; R158
+  was 66.6/66.9/64.5; R154's pre-R156 236K number was 45.2), **114.1 tok/s
+  aggregate** batch 4 p1820 ctx 256K, **106.8 tok/s aggregate** batch 2 fox
+  ctx 256K (was 35.2).  Host-KV
   and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x
   overcount removed, server/batch omit unused global KV, 256 MB host-KV
   headroom + pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M
@@ -40,11 +45,16 @@ not yet implemented in this qwen4exp runner.
   single-CU kernel: 678 -> 62.5 us/layer at 65536 pools (10.8x).  R158 fused
   the launch-gap producers/packs (`hc_norm/pre/tail`, swiglu, post+norm,
   combine+shared+post, router+shared GEMVs), removing ~630 launches/token and
-  making the 236K decode 45.2 -> 64.5 tok/s after R156/R158; dense
-  GEMV/attention compute still keeps the 110 tok/s target open.  Dense
-  stream-K is closed (R157: do
-  not ship; tile arms win on saturated grids, shipped deep K-split wins the
-  starved small-row shapes).
+  making the 236K decode 45.2 -> 64.5 tok/s after R156/R158.  R159 (attention
+  8-cell prefetch + single-token grid, router 256-key bitonic top-k with wave
+  syncs, deep-GEMV dispatch + prefetch, `moe_union_bx` cap, producer→Q8 fusions,
+  QSA `n_pool>=512` sorted path with fused histogram/parallel suffix) raises
+  4K decode to ~82-83 tok/s and 236K decode to 77.1 tok/s; dense
+  GEMV/attention/GDN compute still keeps the 110 tok/s target open.  Dense
+  stream-K is closed (R157: do not ship; tile arms win on saturated grids,
+  shipped deep K-split wins the starved small-row shapes).  Optional T32
+  LPR4/NT128 large-row dispatch was evaluated in R159 and not shipped
+  (re-associates chunk32 sums, no end-to-end gain).
 - **Serving**: persistent HTTP server (`--serve`) with continuous batching
   (`--max-batch 4`), exact session prefix cache (async snapshot copies, atomic
   RAM/disk spill, disk metadata indexed across restarts, shared-prefix reuse,

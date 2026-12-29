@@ -2427,6 +2427,79 @@ __global__ __launch_bounds__(512, 1) void k_gemv_q8s_deep(const int8_t * __restr
 
             const int8_t * wrow = Wq + (size_t)row * nblk * 32;
             const __half * drow = Wd + (size_t)row * nblk;
+            // R159: BATCH=1/LPR=WAVE (single-token decode, 260x8192 HC projections) is latency-bound:
+            // a 260-row shape leaves one wave a row on ~65 blocks and four dependent K passes.  Prefetch
+            // four weight blocks before computing them (same p order, same dot8_seq + scale arithmetic);
+            // keeps the large-depth/prefill instantiations on the original rolled loop.
+            if constexpr (BATCH == 1 && LPR == WAVE) {
+                int p = 0;
+#pragma unroll 1
+                for (; p + 4 <= npass_l; p += 4) {
+                    int4 pw0[4], pw1[4];
+                    float pws[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int i = (p + k) * LPR + bres;
+                        if (i < nb) {
+                            const int blk = b0 + i;
+                            const int4 * wp = reinterpret_cast<const int4 *>(wrow);
+                            pw0[k] = wp[blk];
+                            pw1[k] = wp[nblk + blk];
+                            pws[k] = __half2float(drow[blk]);
+                        } else {
+                            pw0[k] = make_int4(0, 0, 0, 0);
+                            pw1[k] = make_int4(0, 0, 0, 0);
+                            pws[k] = 0.f;
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int i = (p + k) * LPR + bres;
+                        if (i >= nb) continue;
+                        const int w[8] = {pw0[k].x, pw0[k].y, pw0[k].z, pw0[k].w,
+                                          pw1[k].x, pw1[k].y, pw1[k].z, pw1[k].w};
+                        const int4 a0 = s_alo[i], a1 = s_ahi[i];
+                        const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                        acc[0] += pws[k] * s_d[i] * (float)dot8_seq(w, a);
+                    }
+                }
+                if (p + 2 <= npass_l) {
+                    int4 pw0[2], pw1[2];
+                    float pws[2];
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int i = (p + k) * LPR + bres;
+                        const int blk = b0 + i;
+                        const int4 * wp = reinterpret_cast<const int4 *>(wrow);
+                        pw0[k] = wp[blk];
+                        pw1[k] = wp[nblk + blk];
+                        pws[k] = __half2float(drow[blk]);
+                    }
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const int i = (p + k) * LPR + bres;
+                        const int w[8] = {pw0[k].x, pw0[k].y, pw0[k].z, pw0[k].w,
+                                          pw1[k].x, pw1[k].y, pw1[k].z, pw1[k].w};
+                        const int4 a0 = s_alo[i], a1 = s_ahi[i];
+                        const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                        acc[0] += pws[k] * s_d[i] * (float)dot8_seq(w, a);
+                    }
+                    p += 2;
+                }
+#pragma unroll 1
+                for (; p < npass_l; ++p) {
+                    const int i = p * LPR + bres;
+                    if (i >= nb) continue;
+                    const int blk = b0 + i;
+                    const int4 * wp = reinterpret_cast<const int4 *>(wrow);
+                    const int4 w0 = wp[blk], w1 = wp[nblk + blk];
+                    const int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                    const float ws = __half2float(drow[blk]);
+                    const int4 a0 = s_alo[i], a1 = s_ahi[i];
+                    const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                    acc[0] += ws * s_d[i] * (float)dot8_seq(w, a);
+                }
+            } else {
             // R117 measured `#pragma unroll 2` here: it is the textbook fix for a small grid (a 260-row
             // shape is 33 blocks, so ~16 loads in flight) and it made the *whole run* 5% slower -- the
             // register pressure of the second iteration costs the large shapes more than it gives the
@@ -2458,6 +2531,7 @@ __global__ __launch_bounds__(512, 1) void k_gemv_q8s_deep(const int8_t * __restr
                         acc[t] += ws * s_d[(size_t)t * nb + i] * sub;
                     }
                 }
+            }
             }
 
             // one reduction per row, after the whole row has been walked.  With LPR < WAVE this is
@@ -2513,6 +2587,11 @@ __global__ void k_gemv_q8s_deep_multi(GemvJobs<NJOB> J, const int8_t * __restric
     const int bres = lane - rsub * LPR;
     const int npass = (nblk + LPR - 1) / LPR;
     const int j = (int)blockIdx.y;
+    // R159: a multi-job grid shares gridDim.x across jobs of very different sizes (qkvz 12288 rows next
+    // to beta 64, the shared-expert coef row 1 next to its 512-wide gate): skip a block before staging
+    // its LDS activation when no row of this job can fall to it.  Block-uniform, and the row loop below
+    // is unchanged.
+    if (blockIdx.x * nwave * RPW >= J.M[j]) return;
 
     extern __shared__ int8_t smem[];
     int4 * s_alo = reinterpret_cast<int4 *>(smem);           // BATCH*nblk int4
@@ -3432,7 +3511,11 @@ inline void launch_gemv_soa_any(const void * Wq, const void * Wd, const void * A
     // batch arms were measured on the `soa` path and are left alone.
     else if (BATCH == 1 && M <= 512 && gemv_soa_deep_ok(nblk))
         launch_gemv_soa_deep<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);
-    else if (gemv_soa_ok(nblk)) launch_gemv_soa<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);
+    // R159: M=2048, nblk=128 (ssm_out / wo, 40 launches a token) is 26.5 us on the register/SLOTS
+    // kernel against 19.5 us on the LDS-staged deep arm (r59 microbench); same per-lane block order
+    // and same butterfly reduction, verified bit-identical.
+    else if (gemv_soa_ok(nblk) && !(BATCH == 1 && nblk > 64 && M > 512))
+        launch_gemv_soa<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);
     else if (BATCH <= 1 || (size_t)BATCH * (size_t)nblk * 36u <= 65536u)
         launch_gemv_soa_deep<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);
     else {

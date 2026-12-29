@@ -179,6 +179,7 @@ struct qsa_topk_state {
     int need;            // how many of that bin are taken: k - n_above
     int k;               // the selection size
     int cnt_a, cnt_b;    // emit counters (above / collected into the bin list)
+    int done[2];         // R159: last-block counters for the fused histogram+threshold launches
 };
 
 // How many boundary-bin candidates the scratch can hold.  4096 candidates inside a 0.03-wide window is
@@ -217,52 +218,86 @@ __global__ void k_qsa_max(const float * __restrict__ score, int n_pool, qsa_topk
         st->cnt_a = 0;
         st->cnt_b = 0;
     }
+    // R159: the histograms are zeroed in the last block of each hist_thresh round and never in the
+    // scratch memset; make round 1 start from zero without a copy-engine memset.
+    if (blockIdx.x == 0 && threadIdx.x < 256) hist[threadIdx.x] = 0;
 }
 
 // 256 bins over [st->lo, st->top); the histogram itself is zeroed by `thresh`, so there is no memset
 // launch per round.
-__global__ void k_qsa_hist(const float * __restrict__ score, int n_pool,
-                           const qsa_topk_state * __restrict__ st, int * __restrict__ hist) {
-    __shared__ int sh[256];
-    for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x) sh[i] = 0;
+__global__ void k_qsa_hist_thresh(const float * __restrict__ score, int n_pool,
+                                  qsa_topk_state * __restrict__ st, int * __restrict__ hist,
+                                  int round) {
+    // R159: histogram and threshold in one launch.  Every block builds its shared histogram, adds it
+    // to the global hist, fences, and bumps st->done[round-1]; the last block copies the global hist
+    // to shared, runs the exact same threshold scan as k_qsa_thresh, and the other threads zero the
+    // global hist in parallel for the next round.  Saves one launch pair and the 16-us serial global
+    // scan/zero kernel per layer.
+    __shared__ int sh[512];
+    __shared__ int is_last;
+    const int tid = (int)threadIdx.x;
+    sh[tid] = 0;
     __syncthreads();
     const float lo = st->lo, hi = st->top;
     const float inv = 256.f / (hi > lo ? hi - lo : 1.f);
-    for (int b = (int)blockIdx.x * blockDim.x + (int)threadIdx.x; b < n_pool;
+    for (int b = (int)blockIdx.x * (int)blockDim.x + tid; b < n_pool;
          b += (int)gridDim.x * (int)blockDim.x) {
         const float v = score[b];
-        if (v < lo || v >= hi) continue;                  // only this window
+        if (v < lo || v >= hi) continue;
         int bin = (int)((v - lo) * inv);
         if (bin > 255) bin = 255;
         if (bin < 0) bin = 0;
         atomicAdd(&sh[bin], 1);
     }
     __syncthreads();
-    for (int i = (int)threadIdx.x; i < 256; i += (int)blockDim.x)
-        if (sh[i]) atomicAdd(&hist[i], sh[i]);
-}
-
-// One thread: the bin the k-th score of this window falls in.  Round 1 turns it into `thr1` (and moves
-// the window's bottom there, leaving the top at the maximum); round 2 turns it into the boundary bin,
-// its two counts, and zeroes the histogram for the next user.
-__global__ void k_qsa_thresh(int * __restrict__ hist, qsa_topk_state * __restrict__ st, int round) {
-    if (threadIdx.x != 0) return;
-    const float w = (st->top - st->lo) / 256.f;
-    int above = 0, bin = 255;
-    for (; bin >= 0; --bin) {
-        if (above + hist[bin] >= st->k) break;
-        above += hist[bin];
+    if (sh[tid]) atomicAdd(&hist[tid], sh[tid]);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const int d = atomicAdd(&st->done[round - 1], 1);
+        is_last = (d == (int)gridDim.x - 1);
     }
-    if (round == 1) {
-        st->lo = st->lo + bin * w;                        // thr1; the top stays the maximum
-    } else {
-        st->n_above = above;
-        st->need = st->k - above;
-        const float thr2 = st->lo + bin * w;
-        st->lo = thr2;
-        st->hi = thr2 + w;
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    sh[tid] = hist[tid];
+    hist[tid] = 0;
+    __syncthreads();
+    // R159: suffix sum over the 256 bins in parallel (Hillis-Steele, integer additions exact), then
+    // every lane finds the unique bin with S[bin] >= k > S[bin+1].  The old single thread scanning
+    // 256 bins serially on the GPU cost ~15 us; this is ~8 shared barriers.
+    int * cur = sh;
+    int * alt = sh + 256;
+    alt[tid] = cur[tid];
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const int v = (tid + off < 256) ? alt[tid + off] : 0;
+        const int nv = alt[tid] + v;
+        __syncthreads();
+        cur[tid] = nv;
+        __syncthreads();
+        int * t = cur; cur = alt; alt = t;
     }
-    for (int i = 0; i < 256; ++i) hist[i] = 0;             // ready for the next round
+    __shared__ int sbin, sabove;
+    if (alt[tid] >= st->k && (tid == 255 || alt[tid + 1] < st->k)) {
+        sbin = tid;
+        sabove = (tid == 255) ? 0 : alt[tid + 1];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float w = (st->top - st->lo) / 256.f;
+        const int above = sabove, bin = sbin;
+        if (round == 1) {
+            st->lo = st->lo + bin * w;
+        } else {
+            st->n_above = above;
+            st->need = st->k - above;
+            const float thr2 = st->lo + bin * w;
+            st->lo = thr2;
+            st->hi = thr2 + w;
+        }
+        st->done[round - 1] = 0;
+    }
 }
 
 // Both emits in one pass over the scores, because they are disjoint halves of the same window: `v >= hi`
@@ -364,7 +399,10 @@ inline void launch_qsa_topk(const float * score, int n_pool, int n_top, int * to
     const int st_ints = (int)((sizeof(qsa_topk_state) + sizeof(int) - 1) / sizeof(int));
     int * hist = scratch + st_ints;
     int * cand = hist + 256;
-    if (hipMemsetAsync(scratch, 0, qsa_topk_scratch_bytes(), s) != hipSuccess) {
+    // R159: k_qsa_max writes every state field except `top` (atomicMax) and the histograms/cand list
+    // are produced or overwritten by the following kernels, so only the 4-byte max accumulator needs
+    // zeroing -- not the 17.5 KB scratch (whose copy-engine memset was a launch a layer).
+    if (hipMemsetAsync(st, 0, sizeof(qsa_topk_state), s) != hipSuccess) {
         fprintf(stderr, "qsa_topk: memset failed\n");
         abort();
     }
@@ -372,10 +410,8 @@ inline void launch_qsa_topk(const float * score, int n_pool, int n_top, int * to
     if (bx < 1) bx = 1;
     if (bx > 240) bx = 240;
     k_qsa_max<<<bx, 256, 0, s>>>(score, n_pool, st, n_top, hist);
-    k_qsa_hist<<<bx, 256, 0, s>>>(score, n_pool, st, hist);
-    k_qsa_thresh<<<1, 32, 0, s>>>(hist, st, 1);
-    k_qsa_hist<<<bx, 256, 0, s>>>(score, n_pool, st, hist);
-    k_qsa_thresh<<<1, 32, 0, s>>>(hist, st, 2);
+    k_qsa_hist_thresh<<<bx, 256, 0, s>>>(score, n_pool, st, hist, 1);
+    k_qsa_hist_thresh<<<bx, 256, 0, s>>>(score, n_pool, st, hist, 2);
     k_qsa_emit_split<<<bx, 256, 0, s>>>(score, n_pool, st, top, cand);
     k_qsa_rank_bin<<<(QSA_TOPK_BIN_CAP + 255) / 256, 256, 0, s>>>(score, st, cand, top);
 }
@@ -384,26 +420,26 @@ inline void launch_qsa_topk(const float * score, int n_pool, int n_top, int * to
 // ascending block order the fused single-token kernel emits, so decode selection is byte-for-byte
 // the same list at every context size.
 __global__ void k_qsa_sort512(int * __restrict__ top) {
+    // R159: 512 threads, one key a thread, instead of 256 threads with a 2-iteration inner loop.
     __shared__ int v[512];
-    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) v[i] = top[i];
+    const int i = (int)threadIdx.x;
+    if (i < 512) v[i] = top[i];
     __syncthreads();
     for (int k = 2; k <= 512; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
-                const int ixj = i ^ j;
-                if (ixj > i) {
-                    const bool asc = (i & k) == 0;
-                    if ((v[i] > v[ixj]) == asc) {
-                        const int tmp = v[i];
-                        v[i] = v[ixj];
-                        v[ixj] = tmp;
-                    }
+            const int ixj = i ^ j;
+            if (ixj > i) {
+                const bool asc = (i & k) == 0;
+                if ((v[i] > v[ixj]) == asc) {
+                    const int tmp = v[i];
+                    v[i] = v[ixj];
+                    v[ixj] = tmp;
                 }
             }
             __syncthreads();
         }
     }
-    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) top[i] = v[i];
+    if (i < 512) top[i] = v[i];
 }
 
 // R155: the multi-block top-k for one token (all CUs, ~37 us at 256K pools) + ascending sort, vs the
@@ -413,7 +449,7 @@ __global__ void k_qsa_sort512(int * __restrict__ top) {
 inline void launch_qsa_topk_sorted(const float * score, int n_pool, int n_top, int * top, int * scratch,
                                    hipStream_t s) {
     launch_qsa_topk(score, n_pool, n_top, top, scratch, s);
-    k_qsa_sort512<<<1, 256, 0, s>>>(top);
+    k_qsa_sort512<<<1, 512, 0, s>>>(top);
 }
 
 inline void launch_qsa_expand(const int * top, const int * pool_idxs, const int * tail, int * sel,

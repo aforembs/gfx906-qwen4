@@ -655,3 +655,15 @@ tokens **64.5 tok/s** (median 15.52 ms/token, p90 15.69).  Tooling: GEMV log rec
 longer than `--ctx` returns rc 2 instead of overflowing; `--profile --prefill-chunk 256` runs on the
 236K prompt and p3664 ctx8192; chunk refs `/tmp/ref{64,128,256}.bin` regenerated; r34_tile stale-row
 max|d| fixed.  Verify KL 5.937e-03 / argmax 198, smoke rc0, r26 549/549, single-MTP exact.
+
+
+**Updated by R159 (2026-12-29):** decode-latency pass (bit-identical producer→Q8 fusions, QSA
+histogram/parallel suffix, router bitonic/syncwarp, attention prefetch/split, deep GEMV dispatch and
+`moe_union_bx` cap) also cuts the 236,625-token ctx262144 prefill to **491.285 s = 482 tok/s** (R158
+604.239 s = 392 tok/s) and decode 16 tokens to **77.1 tok/s** (median 12.95 ms/token, p90 13.32; R158
+64.5 / 15.52).  p3155 chunked prefill 64/128/256 = 769/871/935 tok/s; p3664 ctx8192 chunk256 prefill
+933 tok/s, decode 82.0 tok/s.  Verify argmax 198 / max|dlogit| 1.152e+00 / KL 5.937e-03; chunk
+64/128/256 logits cmp-identical to R158 refs; smoke rc0, r26 549/549, hybrid and single-MTP text
+identical.  Optional T32 LPR4 128t large-row dispatch evaluated (r34) but no end-to-end gain and it
+re-associates chunk32 sums, so not shipped.  Still open: single-stream >=110 tok/s at 256K (remaining
+profile is dense GEMV/attention/GDN compute).
