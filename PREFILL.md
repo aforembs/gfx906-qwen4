@@ -643,3 +643,15 @@ LDR4 128t beats shipped on qkvz/head/etc.) and grid-starved mixdown is already 0
 shipped deep K-split; r34 splitk arms are slower.  Gates unchanged: verify argmax 198, max|dlogit|
 1.152e+00, KL 5.937e-03; single-MTP exact; smoke/r26 pending final re-run.  Unfixed tooling: GEMV log
 0 lines, `--profile` chunk256 `std::length_error` and 3664-token fault, r34 stale-token max|d| column.
+
+
+**Updated by R158 (2026-12-29):** fused producer+Q8 kernels (`hc_norm/pre/tail`, swiglu, hc_post+norm),
+single-token `gemv_multi1` (GDN/attention/FFN job groups) and `k_moe_combine_shared` (+hc_post) remove
+~630 launches/token (~15/block GDN, ~18/block attention) with chunk-64/128/256 logits cmp-identical to
+R157.  p2100 ctx4096 chunk64: decode **58.7 -> 66.6 tok/s** (17.0 -> 15.0 ms/token), prefill **732 -> 770
+tok/s**.  p3664 ctx8192: prefill 899 -> 908 tok/s, decode 62.6 -> 66.9 tok/s.  End-to-end 236,625-token
+prompt at ctx 262144: prefill **604.239 s = 392 tok/s** (R154 234,560 tokens 365 tok/s), decode 16
+tokens **64.5 tok/s** (median 15.52 ms/token, p90 15.69).  Tooling: GEMV log records `gemv_dev`; prompt
+longer than `--ctx` returns rc 2 instead of overflowing; `--profile --prefill-chunk 256` runs on the
+236K prompt and p3664 ctx8192; chunk refs `/tmp/ref{64,128,256}.bin` regenerated; r34_tile stale-row
+max|d| fixed.  Verify KL 5.937e-03 / argmax 198, smoke rc0, r26 549/549, single-MTP exact.

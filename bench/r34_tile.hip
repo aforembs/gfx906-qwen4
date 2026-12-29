@@ -42,6 +42,7 @@ static void * dalloc_bytes(size_t n) {
 static float frand() { return (float)((rand() % 2001) - 1000) / 1000.f; }
 
 static int g_last_ns = 1;          // the K-split an arm used, for the report
+static int g_last_tokens = 64;     // tokens this arm actually wrote (T<64 arms leave the rest stale)
 
 static double time_ms(hipStream_t s, int passes, const std::function<void()> & body) {
     double best = 1e9;
@@ -243,7 +244,7 @@ static double arm_tile(const void * Wq, const void * Wd, const void * Aq, const 
     const size_t lds = (size_t)T * 16 * 36;
     const int rows = (NT / 16) * RPW;
     const int bx = (M + rows - 1) / rows;
-    g_last_ns = 1;
+    g_last_ns = 1; g_last_tokens = T;
     double us = time_ms(s, passes, [&] {
         k_gemm_q8_tile_bench<T, RPW, NT><<<bx, NT, lds, s>>>((const int8_t *)Wq, (const __half *)Wd,
                                                        (const int8_t *)Aq, (const __half *)Ad, o, M, nblk);
@@ -254,6 +255,7 @@ static double arm_tile(const void * Wq, const void * Wd, const void * Aq, const 
 template <int T, int NS, int RPW = 2, int NT = 256>
 static double arm_tile_split(const void * Wq, const void * Wd, const void * Aq, const void * Ad, float * o,
                              int M, int nblk, hipStream_t s, int passes, double * dmax) {
+    g_last_tokens = T;
     // stream-K, done the cheap way: `NS` CTAs per row group walk interleaved K-slices and write partials,
     // then one reduce kernel sums them.  This is the shape that fixes a *grid*, not a kernel -- the same
     // inner loop as `arm_tile`, so the only difference is blocks in flight (and one extra read+write of
@@ -277,6 +279,7 @@ static double arm_tile_split(const void * Wq, const void * Wd, const void * Aq, 
 template <int T, int MAXNS, int RPW = 2, int NT = 256>
 static double arm_tile_auto(const void * Wq, const void * Wd, const void * Aq, const void * Ad, float * o,
                             int M, int nblk, hipStream_t s, int passes, double * dmax) {
+    g_last_tokens = T;
     const int rows = (NT / 16) * RPW;
     const int bx = (M + rows - 1) / rows;
     static int ns_seen = 0;
@@ -304,7 +307,7 @@ static double arm_lpr(const void * Wq, const void * Wd, const void * Aq, const v
     constexpr size_t lds = (size_t)T * LPR * 36;
     constexpr int rows = (NT / LPR) * RPW;
     const int bx = (M + rows - 1) / rows;
-    g_last_ns = 1;
+    g_last_ns = 1; g_last_tokens = T;
     double us = time_ms(s, passes, [&] {
         k_gemm_q8_tile<T, RPW, LPR, NT><<<bx, NT, lds, s>>>(
             (const int8_t *)Wq, (const __half *)Wd, (const int8_t *)Aq, (const __half *)Ad, o, M, nblk);
@@ -318,6 +321,7 @@ static double arm_shipped(const void * Wq, const void * Wd, const void * Aq, con
     // the shipped shape: one launch a D-token group, which is what the runner issues at chunk 16/32 --
     // and D is 4 when 8 * nblk * 36 does not fit the LDS, which is the runner's own rule
     const int d = (size_t)D * (size_t)nblk * 36u <= 65536u ? D : 4;
+    g_last_tokens = T;
     double us = time_ms(s, passes, [&] {
         for (int t = 0; t < T; t += d)
             launch_gemv_soa_lpr<D, true>((const int8_t *)Wq, (const __half *)Wd,
@@ -415,7 +419,8 @@ int main(int argc, char ** argv) {
             std::vector<float> got((size_t)MAXB * (size_t)sh.M);
             HIPCHK(hipMemcpy(got.data(), o, sizeof(float) * got.size(), hipMemcpyDeviceToHost));
             double dm = 0.0;
-            for (int t = 0; t < MAXB; ++t)
+            const int ncmp = std::min(MAXB, g_last_tokens);
+            for (int t = 0; t < ncmp; ++t)
                 for (int r = 0; r < sh.M; ++r)
                     dm = std::max(dm, (double)fabs(got[(size_t)t * sh.M + r] - ref[(size_t)t * sh.M + r]));
             const double per_token = mb / 16.0;               // the 16-token prompt every arm is timed on

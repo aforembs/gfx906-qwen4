@@ -1290,3 +1290,31 @@ QSA top-k, and R157 closed the dense stream-K question (do not ship).**
    comparison should be fixed before shipping any tile arm.
 5. **Skipped/open**: 8 h soak / p99 explicitly skipped; NemoChonk remains a new port; single-stream
    >=110 tok/s at 256K remains open (compute floor); 256K end-to-end re-measure after R156 pending.
+
+
+## 11. Status after R158 and what is left (2026-12-29)
+
+**R158 closed the decode launch-gap work and the tooling defects carried from R157; the 236K end-to-end
+measurement is now done.**
+
+1. **256K end-to-end decode measured.**  236,625-token prompt at ctx 262144 (host-KV tier): prefill
+   **604.239 s = 392 tok/s**, decode 16 tokens **64.5 tok/s** (median **15.52 ms/token**, p90 15.69,
+   min 15.30, max 15.81), within ~0.5 ms/token of R158's 4K 15.0 ms figure.  Long-context overhead is
+   therefore mostly gone after R156, but the 110 tok/s gate (9.1 ms/token) remains open: profile total
+   ~15 ms/token (ffn routed 1.4, mixer 0.4, router 0.2, gdn 0.4, attn 0.6; head span absorbs stream
+   wait), so the remainder is dense-GEMV/attention compute, not launch gaps.
+2. **Decode launch-gap fusions landed.**  Fused producer+Q8 kernels (`hc_norm/pre/tail`, swiglu,
+   hc_post+norm), single-token `gemv_multi1` (GDN qkvz+beta, attention wk/wv/iq/ik, FFN
+   router+shared), and `k_moe_combine_shared` (+ hc_post) remove ~630 launches/token (~15/block GDN,
+   ~18/block attention).  Measured p2100 ctx4096 chunk64: decode **58.7 -> 66.6 tok/s** (17.0 -> 15.0
+   ms/token, +13.5%), prefill **732 -> 770 tok/s** (+5.2%); p3664 ctx8192: prefill 899 -> 908 tok/s,
+   decode 62.6 -> 66.9 tok/s.  The `gemv_multi` `g_nb` trap (single decode used the last prefill chunk's
+   `g_nb`, nondeterministic at p3155 chunk64) is fixed with `gemv_multi1`; state-load at pos3154 is
+   deterministic and bit-identical to R157.
+3. **Gates**: verify argmax 198, max |dlogit| 1.152e+00, KL 5.937e-03 unchanged; chunk 64/128/256
+   `--dump-logits` cmp-identical to R157; `make smoke` rc 0; `r26_forward` **549/549**; single-MTP vs
+   non-MTP text identical.  R158 tooling: GEMV log fixed, prompt>ctx now rc 2 (the R157 profile abort
+   case), chunk refs `/tmp/ref{64,128,256}.bin` regenerated, r34_tile stale-row max|d| fixed.
+4. **Still open**: single-stream >=110 tok/s at 256K (dense GEMV/attention compute); optional tile
+   T32 LPR4 128t for large-row chunk shapes (re-associates sums; needs KL/max-diff gate); 8 h soak /
+   p99 latency (skipped); NemoChonk port (separate scope).

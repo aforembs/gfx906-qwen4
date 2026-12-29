@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R157);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R158);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R155-R157)
+## Status (R158)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -21,19 +21,28 @@ not yet implemented in this qwen4exp runner.
   spare-expert LRU cache; with the R154 host-KV tier p4080 at ctx 262144 is
   **627 tok/s** (was 355 hybrid / 178 before hot cache), and a full
   **234560-token prompt** at ctx 262144 completed in 643.4 s = **365 tok/s**.
+  R158: fused producer+packs and single-token `gemv_multi1`/combine+shared
+  fusions raise 4K p2100 decode **58.7 -> 66.6 tok/s** and chunk-64 prefill
+  **732 -> 770 tok/s**; a **236625-token prompt** at ctx 262144 now prefills
+  in **604.2 s = 392 tok/s** and decodes **64.5 tok/s** (median 15.52 ms/token),
+  within ~0.5 ms of 4K; chunk 64/128/256 logits remain bit-identical.
 - **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
   tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
-  direct-mapped hot cache of QSA-selected blocks.  **~60-62 tok/s** at 4K-256K
-  single-seq (ctx 262144 p4080 62.3), **114.1 tok/s aggregate** batch 4 p1820
+  direct-mapped hot cache of QSA-selected blocks.  **~65-67 tok/s** single-seq
+  at 4K-256K (R158 66.6 at 4K, 66.9 ctx 8192, 64.5 on the 236K prompt; R154's
+  pre-R156 236K number was 45.2), **114.1 tok/s aggregate** batch 4 p1820
   ctx 256K, **106.8 tok/s aggregate** batch 2 fox ctx 256K (was 35.2).  Host-KV
   and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x
   overcount removed, server/batch omit unused global KV, 256 MB host-KV
   headroom + pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M
   max-batch 2 now start).  R156: single-token decode uses multi-block QSA
   top-k + sorted 512-index list (identical set/order) instead of the fused
-  single-CU kernel: 678 -> 62.5 us/layer at 65536 pools (10.8x), projecting
-  16.05 -> ~10 ms/token (~100 tok/s) at 256K; dense GEMV/quant/launch gaps
-  still keep the 110 tok/s target open.  Dense stream-K is closed (R157: do
+  single-CU kernel: 678 -> 62.5 us/layer at 65536 pools (10.8x).  R158 fused
+  the launch-gap producers/packs (`hc_norm/pre/tail`, swiglu, post+norm,
+  combine+shared+post, router+shared GEMVs), removing ~630 launches/token and
+  making the 236K decode 45.2 -> 64.5 tok/s after R156/R158; dense
+  GEMV/attention compute still keeps the 110 tok/s target open.  Dense
+  stream-K is closed (R157: do
   not ship; tile arms win on saturated grids, shipped deep K-split wins the
   starved small-row shapes).
 - **Serving**: persistent HTTP server (`--serve`) with continuous batching
@@ -151,6 +160,7 @@ Key flags:
 - `--state-save-prompt FILE`, `--state-save FILE`, `--state-load FILE`
 - `--mtp 2|4`, `--verify GOLDEN`, `--dump-logits FILE`, `--profile`, `--trace FILE`
 - MTP env: `GFX906_QWEN4_MTP_BATCH=1` (batched verify; opt-in VRAM), `GFX906_QWEN4_EXACT_GEMV=1`
+- GEMV log: `GFX906_QWEN4_GEMV_LOG=FILE` (per-launch shape log, now includes single-token `gemv_dev`)
 
 ## Layout
 

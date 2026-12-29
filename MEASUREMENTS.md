@@ -9913,3 +9913,66 @@ split-K decision:
   aborts with `std::length_error` and the 3664-token chunk-256 profile run faulted (contradicting the
   recorded 939 tok/s), both still unfixed.  The 8 h soak / p99 latency item remains skipped per request;
   NemoChonk remains a separate port.
+
+## R158 — Decode launch-gap fusions and tooling fixes (2026-12-29)
+
+**Fused producer + Q8 quantisers (all byte-identical to the prior kernel sequence).**
+- `k_moe_swiglu_quant`: two 256-thread blocks per row (FF=512 = 16 Q8 blocks), each wave64 owns its
+  two 32-value blocks; each lane computes one `x/(1+expf(-x))*u` value and the half-wave max uses
+  `__shfl_xor` 16..1 (the exact max over the 32 values), then the same `amax/127`, reciprocal and
+  `lrintf` as `k_quant_q8_soa`.  Replaces swiglu+quant in every routed/shared device path.
+- `k_hc_pre_quant`: one 1024-thread block per token computes the 2048 mixed values (2 a thread), stages
+  them in shared and quantises 64 blocks with 32 wave64s.  `k_hc_tail_quant`: one 256-thread block per
+  token computes lo/inj, then 4 wave64s quantise the 8 loh blocks.  `k_hc_norm_quant`: grid
+  `(4, ntok)`, one 256-thread block per stream (same RMSNorm reduction as `k_hc_norm`), stages 2048
+  values in 8 KB shared and quantises the 64 stream-local blocks with 4 wave64s.
+- `k_hc_post_norm_quant`: grid `(4, ntok)`, fuses the `hc_post` residual add (`residual + block_out *
+  2*sigmoid(inject[h])`) with the FFN half's `hc_norm` and Q8 pack, writing `cur` as before.
+
+**Fewer dense launches (bit-identical arithmetic).**
+- `gemv_multi1<NJOB>`: single-token multi-job launcher uses `launch_gemv_soa_deep_multi<1,true,NJOB>`
+  (LPR=WAVE deep arm is bit-identical to `gemv_dev`; `r30_levers` R108/R114).  Combines GDN
+  `qkvz+beta_alpha` (2→1), attention `wk+wv+iq+ik` (4→1), and FFN `router+sh_gate+sh_up+sh_coef` (4→1).
+- Caught in gate testing: `gemv_multi` switches on the global `g_nb`, and the chunked-prefill loop can
+  leave `g_nb` at the last chunk size (e.g. p3155 chunk64 leaves `g_nb=2`).  The single decode path was
+  then running the BATCH=2 arm over one valid activation row (uninitialised second row, OOB writes);
+  p2100 happened to leave `g_nb=1`, which is why the chunk gate depended on the prompt length.  The
+  single path now calls `gemv_multi1`, which never reads `g_nb`; state-load at p3155 pos3154 is
+  deterministic across runs and bit-identical to the R157 binary (maxdiff 0).
+- `k_moe_combine_shared`: fuses rank-order MoE combine + shared-expert add (+ optional hyper-connection
+  post add) in one kernel.  Single dev-chain computes the shared expert before the MoE (using the
+  `aq2/ad2` scratch as the shared pack target so `aq/ad` keeps `mixed`) and fuses combine+shared+post
+  (3→1).  Batch resident `ffn_moe_chunk` takes optional shared/coef/output/residual/inject pointers and
+  fuses the same three (3→1); hybrid groups fuse combine+shared (2→1) and keep the stack `hc_post`.
+
+**Tooling fixes.**
+- `gemv_dev` now calls `gemv_note` before its launch, so `GFX906_QWEN4_GEMV_LOG` actually records the
+  single-token path (23,925 lines on p2100+32 tokens instead of 0).
+- CLI rejects a prompt longer than `--ctx` with a clear stderr message and rc 2 (was running past ctx).
+- `bench/r34_tile.hip` tracks `g_last_tokens` per arm and compares only `min(MAXB, g_last_tokens)`
+  tokens in max|d| (T<64 arms no longer report stale rows ~4e3 as arithmetic errors).
+- Chunk refs regenerated from the current binary: `/tmp/ref64.bin`, `/tmp/ref128.bin`,
+  `/tmp/ref256.bin` (p3155, tokens 2, 1,986,560 bytes each).
+
+**Measured** (greedy, p2100 ctx 4096, chunk 64, `--no-gather`, `--arena`, 64 generated tokens):
+- decode **58.7 → 66.6 tok/s** (17.0 → 15.0 ms/token, +13.5%); prefill **732 → 770 tok/s** (+5.2%).
+- `--profile`: 4K decode baseline profile was 15.89 ms/token kernel sum + 1.98 ms gaps (~1974
+  launches/token); R158 removes ~630 launches/token (about 15/block GDN, 18/block attention), and
+  `gemv_log` now records them.
+- **Bit-identical**: chunk 64/128/256 `--dump-logits` on p3155 tokens 2 **`cmp` identical** to the
+  R157 binary; chunked prefill state file deterministic; state-load decode at pos3154 deterministic and
+  bit-identical to R157 (maxdiff 0); hybrid path (`--arena-slabs 1`, p275 chunk 8 tokens 2) `cmp`
+  identical to R157.  `--verify` argmax **198**, max|dlogit| **1.152e+00**, KL
+  **5.937e-03** unchanged; `make smoke` rc 0; `r26_forward` **549/549**; single-MTP vs non-MTP text
+  identical (`--mtp 4` on p275).
+- **Long-context 256K decode** p3664? no: 236,625-token prompt at ctx 262144, chunk 256, host-KV tier: prefill **604.239 s = 392 tok/s**
+  (R154's 234,560-token run was 643.432 s = 365 tok/s); decode 16 tokens 0.248 s = **64.5 tok/s**,
+  median **15.52 ms**, p90 15.69, min 15.30, max 15.81.  With R156's top-k fast path long-context
+  decode is within ~0.5 ms/token of the 4K 15.0 ms figure (R154 recorded 45.2 tok/s at 234K before
+  R156/R158); still below the 110 tok/s gate.  Profile total ~15 ms/token: ffn routed 1.4 ms, ffn
+  mixer 0.4, router 0.2, gdn 0.4, attn 0.6 (head span absorbs the stream wait), so the remaining gap
+  is dense-GEMV/attention compute, not launch gaps.
+- p3664 ctx 8192 chunk 256 tokens 16: prefill **899 → 908 tok/s** (old/new), decode median
+  **62.6 → 66.9 tok/s** (14.89 ms/token new); `--profile --prefill-chunk 256` works (the R157 abort
+  was an unguarded prompt>ctx; that now exits rc 2 with a clear message), and the 236K profile run above
+  also used chunk 256 successfully.
