@@ -628,3 +628,18 @@ Host KV on/off logits are byte-identical (ctx 4096 md5 `74bb44c9…`, ctx 262144
 p4080 random 35.9 -> **59.0 tok/s** (non-MTP 61.9) while keeping 1.97x on repetitive prompts.  P5's
 dense tail / K-split stream-K item remains unpriced and untouched (no arithmetic or reduction-order
 changes).
+
+**Updated by R155/R156/R157 (2026-12-29):** block-40 MTP state is now part of the state snapshot trailer
+(clean miss without it; suffix extension re-runs only block 40), giving 2560->3154 token prefill
+4.469 -> **0.954 s (3308 tok/s)** with identical state files/text; server `--mtp 4` prefix reuse
+works.  Batched multi-sequence MTP verify is opt-in (`GFX906_QWEN4_MTP_BATCH=1`, up to 4 jobs, M<=16,
+exact arms forced) and matches non-MTP pairwise and under `EXACT_GEMV=1` at 4 concurrent.  The single-token
+fused QSA top-k was a 678 us/layer (65536 pools) single-CU bottleneck; decode now takes multi-block
+`launch_qsa_topk` + 512-index sort (62.5 us/layer, 10.8x, identical set/order), keeping fused for
+prefill chunks and for n_pool < 1024.  This projects ~16.05 -> ~10 ms/token at 256K (~100 tok/s), still
+below the 110 single-stream gate; dense GEMV (5.3 ms), quantization launches (~1.5 ms) and ~2 ms launch
+gaps remain.  Dense stream-K is closed as not worth shipping: large-row grids are saturated (tile T32
+LDR4 128t beats shipped on qkvz/head/etc.) and grid-starved mixdown is already 0.09 us/token with the
+shipped deep K-split; r34 splitk arms are slower.  Gates unchanged: verify argmax 198, max|dlogit|
+1.152e+00, KL 5.937e-03; single-MTP exact; smoke/r26 pending final re-run.  Unfixed tooling: GEMV log
+0 lines, `--profile` chunk256 `std::length_error` and 3664-token fault, r34 stale-token max|d| column.

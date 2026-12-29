@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R154);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R157);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R154)
+## Status (R155-R157)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -29,7 +29,13 @@ not yet implemented in this qwen4exp runner.
   and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x
   overcount removed, server/batch omit unused global KV, 256 MB host-KV
   headroom + pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M
-  max-batch 2 now start).
+  max-batch 2 now start).  R156: single-token decode uses multi-block QSA
+  top-k + sorted 512-index list (identical set/order) instead of the fused
+  single-CU kernel: 678 -> 62.5 us/layer at 65536 pools (10.8x), projecting
+  16.05 -> ~10 ms/token (~100 tok/s) at 256K; dense GEMV/quant/launch gaps
+  still keep the 110 tok/s target open.  Dense stream-K is closed (R157: do
+  not ship; tile arms win on saturated grids, shipped deep K-split wins the
+  starved small-row shapes).
 - **Serving**: persistent HTTP server (`--serve`) with continuous batching
   (`--max-batch 4`), exact session prefix cache (async snapshot copies, atomic
   RAM/disk spill, disk metadata indexed across restarts, shared-prefix reuse,
@@ -40,7 +46,10 @@ not yet implemented in this qwen4exp runner.
   still open).  Lone vs two concurrent requests produced identical greedy
   output texts in the R154 determinism check (snapshots replay stored state,
   not a recomputation; arbitrary mixed-schedule bit-identical logits are not
-  promised).
+  promised).  MTP snapshots carry a block-40 trailer (restored with `--mtp`,
+  clean miss without it); 2560 -> 3154 token prefill 4.469 -> **0.954 s
+  (3308 tok/s)**; server MTP prefix reuse works.  Batched multi-sequence MTP
+  verify is opt-in via `GFX906_QWEN4_MTP_BATCH=1` (default VRAM unchanged).
 - **Multi-sequence / batch**: `--batch N --prefill-chunk P` shares dense/MoE
   projections across sequences (~950 tok/s aggregate prefill, ~156 tok/s
   aggregate decode at batch 4 on short prompts); power-of-two schedules.
@@ -51,8 +60,9 @@ not yet implemented in this qwen4exp runner.
   (mtp2/mtp4) and **1.91x** with mtp4 on the repeated fox prompt; p240b 96 tok
   is 1.19x with mtp2 (1.08x mtp4). Wired into `--batch N` (per-sequence
   states, exact, sequential rounds) and `--serve` (per-slot MTP state, mixed
-  pass KV sync; greedy requests speculate, non-greedy fall back; MTP jobs
-  rebuild prompts instead of restoring session snapshots). Works with the QSA
+  pass KV sync; greedy requests speculate, non-greedy fall back; block-40 KV
+  snapshots restored from the state trailer, suffix extension re-runs only
+  block 40; opt-in batched multi-sequence verify `GFX906_QWEN4_MTP_BATCH=1`). Works with the QSA
   indexer active (ctx > 2048 / long prompts): trunk verify rollback restores
   and replays indexer ring/pool state, and block-40 draft indexer state is
   snapshotted/replayed on rejects; measured 2.06x on a 3501-token repetitive
@@ -140,6 +150,7 @@ Key flags:
 - `--serve PORT`, `--max-batch N`, `--cache-mem-mb MB`, `--cache-dir DIR`
 - `--state-save-prompt FILE`, `--state-save FILE`, `--state-load FILE`
 - `--mtp 2|4`, `--verify GOLDEN`, `--dump-logits FILE`, `--profile`, `--trace FILE`
+- MTP env: `GFX906_QWEN4_MTP_BATCH=1` (batched verify; opt-in VRAM), `GFX906_QWEN4_EXACT_GEMV=1`
 
 ## Layout
 

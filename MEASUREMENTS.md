@@ -9837,3 +9837,79 @@ direct-mapped hot cache of the selected 4-cell blocks in VRAM.  The arena theref
 - **Gates**: `make smoke` rc 0; `r26_forward` **549/549**; `--verify` argmax **198**, max |dlogit|
   **1.152e+00**, KL **5.937e-03**; `--verify --mtp 4` same; chunk 64/256 host-KV logits identical;
   all exactness gates above; MTP/adaptive output exact vs non-MTP.
+
+## R155 — Cached block-40 MTP snapshots and batched multi-sequence verify (2026-12-29)
+
+**Block-40 (MTP) snapshot cache.**  State snapshots now append a trailer after the 40-block state:
+magic `0x4d34304b` ("M40K"), kind 1, the block-40 `State.cur`, the four KV arrays for `mtp_state[NBLK]`
+(`Bmtp`), the block-40 `ik_pool` (`(N/4)*128` halves), `ik_ring` (4x128 floats) and ring count 0.  It
+is written only when the block-40 state covers exactly the snapshotted token count.  Restoring a snapshot
+with `--mtp`/server MTP reads the trailer; a file without it is a clean miss (never a half-restored draft
+state) and starts a fresh draft state.  `serialize_state_st` / `load_state_fp` / `deserialize_state_st`
+gained explicit MTP-state arguments; the server snapshots MTP jobs too and passes each job's
+`mtp_pool[pool][NBLK]`.  Suffix extension re-runs only block 40 over the new tokens
+(`mtp_prompt_init_suffix`) from the prefill-collected residuals.
+- 266-token prompt from a 256-token snapshot: prefill **0.097 s = 2737 tok/s**, restored text equal to
+  fresh (state files `cmp` identical, including the indexer state).
+- 3154-token prompt from a 2560-token snapshot (101.6 MB): prefill 4.469 s -> **0.954 s = 3308 tok/s**,
+  decode 90.2 vs 84.1 tok/s, text equal.
+- Server `--mtp 4` prefix reuse 266 -> 278 tokens: `reuse prefix 277 token(s)`, prefill 16 ms, output
+  tokens match the `--ids` reference.
+
+**Batched multi-sequence MTP verify (opt-in `GFX906_QWEN4_MTP_BATCH=1`).**  Up to 4 jobs of equal draft
+depth `D` with total `M <= 16` (`M in {2,4,8,16}`) share one exact-arithmetic verify forward
+(`target_chunk_run_multi`) and one `head_forward_b`; `CAP_ROWS=16`, `CAP_SEQ=4` capture buffers, per-slot
+`g_slot_pos`/`g_slot_seq`, per-token PLE insertion and per-sequence rollback (`mtp_finish_verify_multi`,
+captured GDN replay or full re-run under `GFX906_QWEN4_MTP_SLOW=1`).  Extra recurrent backups are only
+allocated when the env var is set, so default VRAM budgets are unchanged.  Fixes found while bringing it
+up: capture-buffer offsets must use the `CAP_ROWS` stride (not 4); `head_buf` needed
+`min(pre_n, CAP_ROWS)` slots for the verify head; batched verify forces `g_lpr_gemv=false` and
+`g_exact_chunk=true` so no depth/tile arm re-associates sums.  Measured: two concurrent server MTP jobs
+log `serve: mtp batch 2 seq(s) x 4 (M=8)` then `x 2 (M=4)` and match the non-MTP single request
+tokens; pairwise MTP == non-MTP for A/B, A/C, A/D, C/D; 4-concurrent with `GFX906_QWEN4_EXACT_GEMV=1`
+gives MTP == non-MTP for all four prompts.  With the default depth arm, 4-concurrent MTP vs non-MTP
+can differ on near ties because non-MTP batched decode/prompt prefill use the approximate R116 LPR16
+arm/grouped MoE while verification is exact -- this is the known R116 chunk arithmetic, not a verify or
+rollback divergence (single-MTP vs single non-MTP and batch-vs-single ctx4096 2100-token prompts match).
+Single-MTP regression: `--mtp 4 --ids` still identical to non-MTP; `--verify` unchanged (argmax 198,
+max |dlogit| 1.152e+00, KL 5.937e-03).  Debug prints (`GFX906_QWEN4_MTP_DBG`) were removed; the
+`--profile` `per_token` vector-slicing bug was fixed.
+
+## R156 — Decode profile and QSA top-k single-token fast path (2026-12-29)
+
+Profile at 4K decode: 15.89 ms/token kernel sum + 1.98 ms gaps, ~1974 launches/token.  Largest kernels:
+`k_gemv_q8s<1,true,1,1>` 3.29 ms, `k_gemv_q8s_deep<1,true,1,1,64>` 2.01, `k_attn_split4g_q8_nt_sel`
+1.29, `k_quant_q8_soa<1>` 1.06, `k_qsa_topk_fused` 0.65, `k_router_topk<8,false>` 0.53.
+QSA top-k microbenchmark (correct pool count, nonnegative scores with ties):
+- `k_qsa_topk_fused` (one block, one CU): 68 us at 526 pools, 68 us at 2048, 82 us at 4096, 222 us at
+  16384, **678 us at 65536** (x10 attention layers = ~6.8 ms/token at 256K!).
+- Multi-block `launch_qsa_topk` + new 512-index bitonic sort (`k_qsa_sort512`) produces the identical
+  selected set and ascending block order (verified against reference and fused at 512..65536 pools):
+  73 us at 526, 66 us at 2048, 67 us at 4096, 93 us at 16384, **62.5 us at 65536 (10.8x)**.
+Integration `launch_qsa_topk_any` uses the sorted multi-block path for single-token decode when
+`n_pool >= 1024` and keeps the fused kernel for prefill chunks (one block per token fills the card).
+At 256K this removes ~6.15 ms/token of the ~16.05 ms/token (62.3 tok/s) decode budget, projecting
+~10 ms/token (~100 tok/s) single-stream once 256K end-to-end is re-measured; `--verify` gate is
+unchanged.  Other decode costs still open for the >=110 tok/s item: dense GEMV 5.3 ms/token,
+activation quantization 1.5 ms/token (293+81 tiny launches), ~2 ms host launch gaps (hc/quant/router/
+swiglu fusion candidates).
+
+## R157 — Dense stream-K decision and tooling notes (2026-12-29)
+
+`bench/r34_tile` (corrected to judge only the tokens an arm writes) was used for the dense stream-K /
+split-K decision:
+- Large-row shapes already fill the grid with one tile launch: qkvz 7520x2048 shipped 6.68 us/token
+  vs tile T32 LPR4 128t **3.09** (grid 235); head 248320x2048 114.94 vs **76.32** (grid 7760);
+  ssm_out 2048x2048 2.83 vs **2.19**; wo 2048x4096 6.37 vs **4.36**; hc_up 8192x256 2.54 vs **0.81**.
+  Splitting K adds workspace traffic/atomics and cannot help a saturated grid.
+- Grid-starved small-row shapes are already served by the shipped deep K-split: mixdown 260x8192
+  shipped 0.09 us/token (L2-hot 1513 GB/s; deep split arm) vs tile T32 7.63, splitk2 3.60, splitk4
+  2.83, splitk8 3.22; sh_gate 512x2048 shipped 1.32 vs best tile 1.82/1.97.  A single-launch stream-K
+  tile cannot beat the existing deep K-split on the only shapes where stream-K would be needed.
+- **Decision: do not ship a stream-K arm.**  Keep shipped dense arms; no reduction-order change.
+- Tooling caveats recorded: `r34_tile`'s max|d| column compares all 64 tokens against stale outputs for
+  arms with T<64, so splitk/T16 ~4e3 entries are stale rows, not kernel arithmetic errors; `GFX906_QWEN4_GEMV_LOG`
+  emits 0 lines because `gemv_note` is not called on the executed paths; `--profile --prefill-chunk 256`
+  aborts with `std::length_error` and the 3664-token chunk-256 profile run faulted (contradicting the
+  recorded 939 tok/s), both still unfixed.  The 8 h soak / p99 latency item remains skipped per request;
+  NemoChonk remains a separate port.

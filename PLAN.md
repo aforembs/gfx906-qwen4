@@ -1259,3 +1259,34 @@ and 5 from §8 were worked; item 4's 8 h soak and NemoChonk port remain.
    UD-Q4_K_XL 49.72 GiB / 49.505 GB tensor data, Tekken 262144 vocab).  It is a
    separate architecture (GDP/DSA/latent-shortcut MoE, MXFP4/Q4_K) and is not
    implemented in this qwen4exp runner yet.
+
+## 10. Status after R155/R156/R157 and what is left (2026-12-29)
+
+**R155 closed the two MTP follow-ups (5a/5b), R156 found and fixed a large 256K decode bottleneck in
+QSA top-k, and R157 closed the dense stream-K question (do not ship).**
+
+1. **MTP snapshots + batched verify done.**  Block-40 state now travels in the state-file trailer and is
+   restored/replayed by `--state-load` and server snapshots (clean miss when absent; suffix extension
+   only re-runs block 40).  Measured 2560 -> 3154 token prefill 4.469 -> **0.954 s (3308 tok/s)** with
+   identical text/state files; server `--mtp 4` prefix reuse works.  Batched multi-sequence verify
+   (`GFX906_QWEN4_MTP_BATCH=1`, opt-in VRAM) shares one exact verify forward/head for up to 4 jobs
+   (`CAP_ROWS=16`); pairwise MTP == non-MTP and 4-concurrent with `GFX906_QWEN4_EXACT_GEMV=1` matches
+   non-MTP for all four prompts.  Default-arm 4-concurrent MTP vs non-MTP near-tie differences trace to
+   the known approximate R116 LPR16/grouped-MoE chunk arithmetic in non-MTP batched decode, not verify.
+2. **QSA top-k fast path (item 3 partial).**  Correct-pool microbenchmark showed the fused single-block
+   top-k costing **678 us/layer at 65536 pools** (~6.8 ms/token across 10 layers).  Single-token decode
+   now uses multi-block `launch_qsa_topk` + 512-index bitonic sort (identical set/ascending order):
+   **62.5 us/layer at 65536 (10.8x)**; integrated for `n_pool >= 1024`, prefill keeps fused.  Projects
+   ~16.05 -> ~10 ms/token at 256K (~100 tok/s single-stream), still short of the 110 gate; remaining
+   decode gaps: dense GEMV 5.3 ms, quantization launches ~1.5 ms, ~2 ms launch gaps (~1974 launches/tok).
+   End-to-end 256K decode needs re-measuring after this change.
+3. **Dense stream-K (item 4) closed.**  `r34_tile` shows large-row shapes already fill the grid (tile
+   T32 LPR4 128t beats shipped: qkvz 3.09 vs 6.68, head 76.32 vs 114.94 us/token) while grid-starved
+   mixdown is already 0.09 us/token with the shipped deep K-split (tile splitk best 2.83).  **Decision:
+   no stream-K arm**, no reduction-order changes in verified paths.
+4. **Docs/maintenance (item 6) updated** in `MEASUREMENTS.md` R155-R157, `PREFILL.md`, `README.md`.
+   Tooling caveats still open: `GFX906_QWEN4_GEMV_LOG` emits 0 lines; `--profile` at chunk 256 aborts
+   (`std::length_error`) and the 3664-token chunk-256 profile faulted; `r34_tile` max|d| stale-row
+   comparison should be fixed before shipping any tile arm.
+5. **Skipped/open**: 8 h soak / p99 explicitly skipped; NemoChonk remains a new port; single-stream
+   >=110 tok/s at 256K remains open (compute floor); 256K end-to-end re-measure after R156 pending.

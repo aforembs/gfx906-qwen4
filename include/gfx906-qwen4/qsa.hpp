@@ -380,6 +380,42 @@ inline void launch_qsa_topk(const float * score, int n_pool, int n_top, int * to
     k_qsa_rank_bin<<<(QSA_TOPK_BIN_CAP + 255) / 256, 256, 0, s>>>(score, st, cand, top);
 }
 
+// R155: 512-index bitonic sort, used to give the multi-block top-k (`launch_qsa_topk`) the same
+// ascending block order the fused single-token kernel emits, so decode selection is byte-for-byte
+// the same list at every context size.
+__global__ void k_qsa_sort512(int * __restrict__ top) {
+    __shared__ int v[512];
+    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) v[i] = top[i];
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = (i & k) == 0;
+                    if ((v[i] > v[ixj]) == asc) {
+                        const int tmp = v[i];
+                        v[i] = v[ixj];
+                        v[ixj] = tmp;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) top[i] = v[i];
+}
+
+// R155: the multi-block top-k for one token (all CUs, ~37 us at 256K pools) + ascending sort, vs the
+// single-block fused kernel (one CU, ~200 us at 256K pools).  The selected set and emitted order are
+// identical to `k_qsa_topk_fused`; prefill chunks (ntok > 1) keep the fused kernel because its one
+// block per token fills the card without extra launches.
+inline void launch_qsa_topk_sorted(const float * score, int n_pool, int n_top, int * top, int * scratch,
+                                   hipStream_t s) {
+    launch_qsa_topk(score, n_pool, n_top, top, scratch, s);
+    k_qsa_sort512<<<1, 256, 0, s>>>(top);
+}
+
 inline void launch_qsa_expand(const int * top, const int * pool_idxs, const int * tail, int * sel,
                               int n_top, hipStream_t s, const qsa_shape & Q = QSA_QWEN4) {
     const int n = n_top * Q.kpool + Q.tail;
