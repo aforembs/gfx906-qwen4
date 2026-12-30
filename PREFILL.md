@@ -679,3 +679,15 @@ tok/s; p3664 ctx8192 chunk256 prefill 942 tok/s.  Shared-memory sort stages now 
 stage); `--verify` 198 / 1.152e+00 /
 5.937e-03, smoke rc0, r26 549/549, chunk 64/128/256 and hybrid logits cmp-identical, single-MTP and
 p2100/p5336 text identical.  **Long 236K R160:** prefill 498.710 s = 474 tok/s (R159 482, drift), decode 16 tokens **79.5 tok/s**, median **12.31 ms/token** (p90 13.92, min 12.13, max 13.98; R159 77.1 / 12.95); text matches R159.
+
+**Updated by R161 (2026-12-30):** third decode-latency pass: decode-loop `g_nb=1` fix, `hc_up`
+8-lane groups, direct `g_x` residual handoff, device-only head + final-sync wall timing, single-token
+device PLE persistent ring + shared-staged gate kernel (`107 -> 52.55 us`) with bit-exact glibc
+`expf` port (`g_expf`), router+shared-expert swiglu fusion (40 fewer launches/token), and attention
+K-rotate/write, qg+qnorm+rope+Hadamard, and combine+post-gate fusions.  p2100 4K decode
+**85.7-86.0 -> 89.0-90.0 tok/s** (median 11.53-11.62 -> **10.99-11.22 ms/token**, p90 11.48-11.61,
+timer now includes the final sample sync); p2100 chunk64 prefill ~19.3-19.6k tok/s.  Gates:
+`--verify` 198 / 1.152e+00 / 5.937e-03, chunk 64/128/256 and hybrid p275 logits cmp-identical to
+R160 refs, p275 chunks 8/16/64 and p2100 state-load logits match R160, smoke rc0, r26 549/549,
+single-MTP vs non-MTP text identical.  Long 236K and serve/batch not re-measured this rung; still
+open: single-stream >=110 tok/s (remaining dense GEMV/attention/GDN + 248320-row head).

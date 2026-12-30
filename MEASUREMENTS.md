@@ -10228,3 +10228,108 @@ decode 16 tokens **79.5 tok/s** (median **12.31 ms/token**, p90 13.92, min 12.13
 R159 77.1 tok/s / 12.95 ms (median), R158 64.5 / 15.52.  Per-token decode stages: gdn 0.2 ms,
 attn 0.4, ffn mixer 0.3, ffn routed 1.1-1.2, head 9.5-9.6, router 0.2, in-spans 11.7-11.9 ms
 (the two 13.3-13.4 outliers are in the max/p90).  Long-context generated text matches R159 exactly.
+
+## R161 — Decode latency pass 3: device head, device PLE ring + shared gate, router/shared and attention fusions (2026-12-30)
+
+Baseline for this rung is the R160 binary `/tmp/r27_r160` built from commit `4c88344`; A/B runs use
+the standard p2100 ctx4096 harness: `--ctx 4096 --prefill-chunk 64 --device-ffn --arena ... --no-gather
+--state-load /tmp/p2100.sav --prompt-file /tmp/p2100.txt --tokens 32 --temp 0 --profile`.  On a
+quiet host the R160 binary measures **85.7-86.0 tok/s** (median **11.53-11.62 ms/token**, p90
+11.93-11.95, min 11.40-11.42); the final R161 tree measures **89.0-90.0 tok/s** (median
+**10.99-11.22 ms/token**, p90 11.48-11.61, min 10.73-10.81).  R161 moves the end-of-token wall timer
+to **after** sampling/argmax (the final sync is now included), whereas R160's timer stopped before the
+head sample sync, so the R161 gain is conservative.  p2100 chunk64 prefill remains ~19.3-19.6k tok/s.
+
+**Decode-path fixes and fusions (all bit-identical to the arithmetic they replace).**
+- **`g_nb = 1` at the decode-loop top:** after cached chunked prefill the global `g_nb` could be left at
+  the last chunk size, disabling the `g_nb == 1` fused single-token paths (e.g. `hc_up_pre_quant`,
+  attention/FFN mixers).  Set `g_nb = 1` before the per-token `from_prompt` test; MTP sets its own
+  chunk size inside its branch.
+- **`k_hc_up_pre_quant` 8-lane groups:** `grp = tid >> 3`, `me = tid & 7`, `q < 2`,
+  `rid = q * 64 + grp`, `lpr_sum<8>(acc)` (was 16-lane, 4 rows/thread); same row order and Q8 pack,
+  chunk-64 logits identical.
+- **`ffn_half` writes the post-add residual directly to `g_x` when `g_dev_res` is active**
+  (`xdst = g_dev_res ? g_x : g_xout`, sets `g_dev_x_valid = true`), dropping the D2D `g_xout -> g_x`
+  handoff copy per block.
+- **Device-only head (`head_forward_dev`):** one stream sequence of `hc_norm_quant` -> `h_down` GEMV ->
+  `hc_tail_quant` -> `hc_up_pre_quant` -> `h_out` GEMV (248320 rows) with no mid-token host sync; the
+  gated `dev_head` path requires `g_dev_res && mtp_k == 0 && state_save.empty() &&
+  state_save_prompt.empty() && !trace`.  `hipStreamSynchronize(s)` is explicit before the logits/argmax
+  D2H copies; timing (`ph_end(4)`/`dt`) moved to after `sample_host(down(...))` so token wall time
+  includes the final sync.  Byte-identical logits; earlier stage `87.9/87.2/86.7 tok/s`.
+- **Single-token device PLE with persistent circular ring (`ple_insert_dev1` +
+  `k_ple_conv_add_ring`):** replaces the host `ple_insert` round trip/sync per token.  The 10-row
+  (`cap = (K-1)*dil + 1`, K=4, dil=3) conv history stays in a device ring seeded from `S.ring` on first
+  use (reset whenever the host path runs); `launch_hc_norm` writes the current `pcn` slot, then
+  `k_ple_conv_add_ring` computes the same double conv sum (kk=0..3, ages 9/6/3/0), `a/(1+expf(-a))`,
+  and `hidden + gated + conv` in place.  Gated by `dev_ple` (`g_dev_res && mtp_k == 0 &&
+  state_save.empty() && state_save_prompt.empty() && !trace`); `emb` uploaded to `g_ple_emb`.
+- **Fast PLE gate `k_ple_gate_scale_fast`:** four 256-thread blocks (one per stream), shared `sk[256]`/
+  `sq[256]` coalesced staging of the 2048 terms, thread 0 runs the same strictly sequential double dot,
+  then applies the gate to `val` in place; microbench `/tmp/bpg3.hip` 107.37 -> **52.55 us/call**
+  (`same=1` against the 1-block kernel; gs64/128/512/1024/gsv4/gs128x2 77.7/65.7/50.8/49.7/51.9/58.9,
+  chosen gs256).
+- **Bit-exact glibc `expf` port (`g_expf`):** device `expf` differs from the host libm `expf` used by
+  `ple_insert` in ~6.3% of inputs by 1 ulp (double-exp cast still differs ~0.06%); this broke the p275
+  hybrid logits at token 1 (max |d| 0.42 across all 248320 logits).  Ported glibc 2.44's
+  `__expf_finite` double algorithm exactly (InvLn2N/Shift constants, 32-entry scale table, cubic
+  FMA polynomial; 0 mismatches over 2M random inputs in [-40,40]) and used it for the PLE conv silu and
+  gate sigmoid.  Restores baseline identity for p275 at chunks 8/16/64, hybrid `--arena-slabs 1`, and
+  state-load reload; this is the only arithmetic change needed to make the fast PLE path byte-exact to
+  the host decode path.
+- **Router + shared-expert swiglu/Q8 pack fusion:** `k_router_topk_setup` gained optional
+  `sh_g`, `sh_u`, `sh_qs`, `sh_d`, `sh_nblk` arguments and two extra 256-thread passes (el = i & 31,
+  blk = pass*8 + (i>>5), warp-64 amax via `__shfl_xor`, same `lrintf`/half scale).  Single-token
+  `ffn_half` passes `g_sh3, g_sh3 + FF, g_aq2, g_ad2, FF / QK8_0` when `fused_sh`; removes 40
+  `k_moe_swiglu_quant` launches per token (its trace count drops 80 -> 40/token, the remaining 40
+  belong to the routed experts).  Chunk logits identical; stage 88.0-89.0 tok/s.
+- **Attention K-side fusion `k_attn_kv_rotate_write` (16 blocks x 64 threads):** for decode shape
+  `QD == 256 && NKVH == 2 && ROT == 64`, one launch replaces `head_rmsnorm_rope` + `hadamard64_pair`
+  + `kv_write_job1`: K blocks recompute the head RMSNorm (same wave64 4-element tree) and NEOX rope on
+  chunk 0, both K/V chunks run the same Hadamard64 butterfly and write rotated values back to
+  `knr/vf`, and each half-wave packs the Q8 block with the same amax/127 + `lrintf`.  The optional
+  mirror KV write (t < mir_cap) remains a separate `kv_write_job1` reading the rotated buffers; all
+  other attention shapes keep the old path.  Stage 88.9-89.9 tok/s.
+- **Attention qg+qnorm+rope+Hadamard/Q8 fusion `k_attn_qg_qnorm_rope_had` (16 x 64):** fuses the
+  query de-interleave, RMSNorm/partial NEOX rope, the four sibling Hadamard64 butterflies and
+  half-wave Q8 packs into one wave-per-head block, removing `launch_hadamard64_quant` and its
+  `g_qnr` write/read; same chunk-block numbering `blk = (h*4 + k)*2 + half`.  Chunk-64 logits
+  identical; stage median 10.84-11.01 ms.
+- **Selected-attention combine + post-gate fusion `k_attn_combine_post_gate_quant` (64 x 64):**
+  for the `g_idx_on && t >= 2048` path, `launch_attn_split4g_q8_nt_sel` gained an optional
+  `do_combine=false` and each 64-value chunk block does the per-value 16-split softmax combine
+  (same sequential per-split sum and recomputed M/S), the Hadamard64 butterfly, output gate and
+  half-wave Q8 pack; the old combine4_nt + post_gate kernels remain for non-selected/batch paths.
+  Profile per call: new fused kernel **7.53 us** vs old combine4_nt 6.79 + post_gate 3.84 us in the
+  quiet trace; chunk logits identical.
+
+**Rejected / probed / not shipped (all measured).**
+- `k_hc_down_tail_quant` grid/grouped-tail rewrite (260x256 and 52x320 variants) changed token-1
+  logits (max |d| 0.292 over 248320) by changing FMA/rounding/reduction order; microbench `/tmp/bench_hc.hip`
+  original ~10.4-10.7 us (65x256 ~8.5-9.4 plain), grouped-tail hcd2 ~9.8-10.2 (raw=0), dot8/l1-hcd3
+  13.94 (raw=1), no-fence 19.72, plain 9.08 + separate tail 12.44 -> keep the shipped kernel.
+- `k_hc_up_pre_quant` 2-row prefetch 8.37 vs 7.42 us -> not shipped.
+- `gsz = 2` for decode attention split4g: identical logits, 88.8/88.9 tok/s / worse median, no gain ->
+  reverted to `gsz = 1`.
+- Q-head query hoist in `k_attn_split4g_q8_nt_sel` for `GH == 1`: identical logits but 88.0/88.2/87.4
+  tok/s (median 10.90-11.03), no gain -> reverted.
+- Host-side PLE gate (D2H of keyn/qn/val + host double loop + gated H2D): two variants measured
+  87.9/87.7/86.4 and 87.5/85.4/87.2 tok/s with worse p90 spikes (14.2/18.6 ms), slower than the
+  52.55 us fast device kernel -> replaced.
+- QSA single-block top-k hybrid bitonic sort (in-register `__shfl_xor` for j<64, shared only for
+  j>=64): output matched CPU reference but 16.27 vs 16.30 us/call -> not integrated.
+- `k_gemv_q8s_deep<1,true,1,1,64>` grid sweep M2048/nblk128: bx300 **14.07 us** vs shipped bx360
+  14.32 us (~0.25 us/launch, ~10 us/token at 40 launches) and bx420 anomaly 24.61; not worth the
+  dispatch change.  M256/nblk256 head `h_down` bx64-180 measured 7.5-9.8 us (grid60 imbalance -> no
+  change).  Router microbench shuffle-double-reduction candidate from profiling (10.45 vs 11.55 us)
+  left unintegrated; R161's router change is the shared-expert swiglu fusion.
+- `k_ple_gate_scale` vectorized variants microbench (`/tmp/bpg.hip`, `/tmp/bpg2.hip`): float4 g1<2/4/8>
+  95.67/95.37/94.20 us, blocked scalar g2<4/8/16> 99.13/98.21/95.41 us; sequential double chain
+  107.37 us floor; shared-staged 4-block gs256 52.55 us chosen.  All output-identical.
+
+**Gates (final tree).** `--verify`: argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03**;
+chunk 64/128/256 `--dump-logits` on p3155 tokens 2 `cmp` **IDENTICAL** to `/tmp/ref{64,128,256}.bin`;
+hybrid `--arena-slabs 1` p275 chunk8 tokens2 `cmp` **IDENTICAL** to `/tmp/hy_new.bin` (and p275
+chunk 8/16/64 and p2100 state-load logits all match the R160 baseline); `make smoke` rc 0;
+`r26_forward` **549/549**; single-MTP vs non-MTP greedy text identical (p275 tokens8).  Not re-measured
+this rung: long-context 236K prefill/decode and server/batch paths (R160 numbers above).

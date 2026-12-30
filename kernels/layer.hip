@@ -1441,7 +1441,11 @@ template <int PER, bool BALLOT>
 __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __restrict__ assign,
                                     float * __restrict__ rweight, const int * __restrict__ slot_of,
                                     int2 * __restrict__ as_g, int2 * __restrict__ as_d,
-                                    float * __restrict__ weight, int nexp, int k) {
+                                    float * __restrict__ weight, int nexp, int k,
+                                    const float * __restrict__ sh_g = nullptr,
+                                    const float * __restrict__ sh_u = nullptr,
+                                    int8_t * __restrict__ sh_qs = nullptr,
+                                    __half * __restrict__ sh_d = nullptr, int sh_nblk = 0) {
     extern __shared__ double smoe[];
     double * red = smoe;
     double * pe = smoe + blockDim.x;
@@ -1546,18 +1550,45 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
         for (int r = 0; r < k; ++r)
             weight[r] = (float)(red[r] / s8);
     }
+    // R161: the shared expert's swiglu + Q8 pack rides in the same single block after the router
+    // (one 512-value row = 16 Q8 blocks; two 256-thread passes, same per-32 block math as
+    // k_moe_swiglu_quant).  Saves a launch per FFN block.
+    if (sh_g && sh_u && sh_qs && sh_d) {
+        const int el = i & 31;
+        const int half = (i >> 5) & 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx = pass * 256 + i;
+            const int blk = pass * 8 + (i >> 5);
+            if (blk >= sh_nblk * 2) break;
+            const float x = sh_g[idx];
+            const float v = (x / (1.f + expf(-x))) * sh_u[idx];
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+            const float dd = amax / 127.f;
+            const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+            sh_qs[idx] = (int8_t)lrintf(v * rcp);
+            if (el == 0) sh_d[blk] = __float2half(dd);
+        }
+        (void)half;
+    }
 }
 
 inline void launch_router_topk_setup(const float * logits, int2 * assign, float * rweight,
                                      const int * slot_of, int2 * as_g, int2 * as_d, float * weight,
-                                     int nexp, int k, hipStream_t s) {
+                                     int nexp, int k, hipStream_t s,
+                                     const float * sh_g = nullptr, const float * sh_u = nullptr,
+                                     int8_t * sh_qs = nullptr, __half * sh_d = nullptr,
+                                     int sh_nblk = 0) {
     const int threads = 256;
     if (nexp == 128)
         k_router_topk_setup<2, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
-            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k);
+            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k,
+            sh_g, sh_u, sh_qs, sh_d, sh_nblk);
     else
         k_router_topk_setup<8, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
-            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k);
+            logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k,
+            sh_g, sh_u, sh_qs, sh_d, sh_nblk);
 }
 
 // ---------------------------------------------------------------- router fused (R39)
@@ -1975,7 +2006,8 @@ inline void launch_attn_split4g_q8_nt_sel(const void * qq, const void * qd, cons
                                           const void * kd, const void * vq, const void * vd,
                                           float * out, float * pm, float * ps, float * pacc,
                                           const int * sel, int sel_stride, int nq, int nkv,
-                                          int T0, int ntok, int nblk, hipStream_t s, int cstride) {
+                                          int T0, int ntok, int nblk, hipStream_t s, int cstride,
+                                          bool do_combine = true) {
     if (ntok <= 0) return;
     const int ncell = nblk * QK8_0;
     const int gh = nq / nkv;
@@ -2006,8 +2038,10 @@ inline void launch_attn_split4g_q8_nt_sel(const void * qq, const void * qd, cons
         abort();
     }
 #undef ATTN_GNS
-    dim3 cgrid((unsigned)nq, (unsigned)ntok);
-    k_attn_combine4_nt<<<cgrid, 64, 0, s>>>(out, pm, ps, pacc, nq, ncell, T0);
+    if (do_combine) {
+        dim3 cgrid((unsigned)nq, (unsigned)ntok);
+        k_attn_combine4_nt<<<cgrid, 64, 0, s>>>(out, pm, ps, pacc, nq, ncell, T0);
+    }
 }
 
 // Top-k selection: one wave per token.  The scores come out unnormalised; the caller

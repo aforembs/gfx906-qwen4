@@ -2291,7 +2291,7 @@ __global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half *
     __shared__ float gate_s[128];
     const int tid = (int)threadIdx.x;
     const int base = (int)blockIdx.x * 32;
-    const int grp = tid >> 4, me = tid & 15;
+    const int grp = tid >> 3, me = tid & 7;
     const bool ok = me < nblk;
     int4 a0 = make_int4(0, 0, 0, 0), a1 = a0;
     float as = 0.f;
@@ -2302,8 +2302,8 @@ __global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half *
     }
     const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int rid = q * 32 + grp;
+    for (int q = 0; q < 2; ++q) {
+        const int rid = q * 64 + grp;
         const int row = (rid >> 5) * n_embd + base + (rid & 31);
         float acc = 0.f;
         if (ok) {
@@ -2313,7 +2313,7 @@ __global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half *
             const float wscale = __half2float(Wd[(size_t)row * nblk + me]);
             acc = wscale * as * (float)dot8_ilp4(w, a);
         }
-        const float v = lpr_sum<16>(acc);
+        const float v = lpr_sum<8>(acc);
         if (me == 0) gate_s[rid] = v;
     }
     __syncthreads();
@@ -2803,6 +2803,80 @@ __global__ void k_ple_gate_scale(const float * __restrict__ keyn, const float * 
     }
 }
 
+// R161: bit-exact port of glibc's expf (the decode host path's libm expf) for the fast single-token
+// PLE kernels.  glibc 2.44's expf is a double-precision 32-entry table + cubic polynomial with
+// specific FMA/rounding steps; `expf()` on the device differs in ~6% of results by 1 ulp, which
+// changes the PLE conv/gate bits and, through the 40-block network, the logits.  Inputs outside the
+// normal branch (|x| >= 2^44 / specials) are never reached by PLE and fall back to the device expf.
+__device__ inline double gexp_bitsd(uint64_t u) {
+    union { uint64_t u; double d; } v;
+    v.u = u;
+    return v.d;
+}
+__device__ __constant__ uint64_t kGExpTab[32] = {
+    0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL, 0x3fef9301d0125b51ULL,
+    0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL, 0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL,
+    0x3fef06fe0a31b715ULL, 0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+    0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL, 0x3feea47eb03a5585ULL,
+    0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL, 0x3feea11473eb0187ULL, 0x3feea589994cce13ULL,
+    0x3feeace5422aa0dbULL, 0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+    0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL, 0x3fef3720dcef9069ULL,
+    0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL};
+__device__ inline float g_expf(float x) {
+    const uint32_t xb = __float_as_uint(x);
+    if (((xb >> 20) & 0x7ffu) > 0x42au) return expf(x);
+    const double InvLn2N = gexp_bitsd(0x40471547652b82feULL);
+    const double Shift = gexp_bitsd(0x4338000000000000ULL);
+    const double c3 = gexp_bitsd(0x3ebc6af84b912394ULL);
+    const double c2 = gexp_bitsd(0x3f2ebfce50fac4f3ULL);
+    const double c1 = gexp_bitsd(0x3f962e42ff0c52d6ULL);
+    const double xd = (double)x;
+    const double z = fma(InvLn2N, xd, Shift);
+    const double n = z - Shift;
+    const double r = fma(InvLn2N, xd, -n);
+    union { double d; uint64_t u; } zv;
+    zv.d = z;
+    const double scale = gexp_bitsd((zv.u << 47) + kGExpTab[zv.u & 31u]);
+    const double p = fma(c3, r, c2);
+    const double q = fma(r, c1, 1.0);
+    const double r2 = r * r;
+    const double poly = fma(p, r2, q);
+    return (float)(poly * scale);
+}
+
+// R161: the single-token PLE gate + scale.  The four 2048-term double dots are strictly sequential
+// (bit-identical to k_ple_gate_scale), but four blocks (one stream each) let the memory loads of the
+// 2048 terms run coalesced through shared memory while each stream's double accumulation chain stays
+// in order.  Same 256-thread/sigmoid math, then applies the gate to the value stream in place.
+__global__ void k_ple_gate_scale_fast(const float * __restrict__ keyn, const float * __restrict__ qn,
+                                      const float * __restrict__ val, float * __restrict__ gated) {
+    const int h = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    __shared__ float sk[256], sq[256], sgate;
+    const float * kt = keyn + (size_t)h * NEMBD;
+    const float * qt = qn + (size_t)h * NEMBD;
+    double acc = 0.0;
+    for (int base = 0; base < NEMBD; base += 256) {
+        sk[tid] = kt[base + tid];
+        sq[tid] = qt[base + tid];
+        __syncthreads();
+        if (tid == 0) {
+#pragma unroll 8
+            for (int j = 0; j < 256; ++j) acc += (double)sk[j] * (double)sq[j];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float sv = (float)(acc / sqrt((double)NEMBD));
+        const float mag = sqrtf(fmaxf(fabsf(sv), 1e-6f));
+        sgate = 1.f / (1.f + g_expf(-(sv < 0 ? -mag : mag)));
+    }
+    __syncthreads();
+    const float gate = sgate;
+    float * gt = gated + (size_t)h * NEMBD;
+    for (int i = tid; i < NEMBD; i += 256) gt[i] = val[i] * gate;
+}
+
 template <int NE>
 __global__ void k_ple_conv_add(const float * __restrict__ seq, const float * __restrict__ cw,
                                const float * __restrict__ hidden, const float * __restrict__ gated,
@@ -2897,6 +2971,77 @@ static void ple_insert_chunk_dev(Block & b, State & S, float * hidden_d,
     for (int idx = 0; idx < keep; ++idx)
         nr.emplace_back(tail.begin() + (size_t)idx * DIM, tail.begin() + (size_t)(idx + 1) * DIM);
     S.ring.swap(nr);
+}
+
+
+// R161: single-token device PLE with a persistent circular device ring.  Same arithmetic as the
+// host `ple_insert` + the R131 device chunk path (pack -> ple projections -> norms -> gate -> norm ->
+// conv+silu+residual), but no host round trip or stream sync per token and the 10-row conv ring
+// stays on the device instead of being copied down/up every step.
+static float * g_ple_ring_d = nullptr;
+static float * g_ple_cw_d = nullptr;
+static bool g_ple_ring_ready = false;
+static int g_ple_ring_filled = 0, g_ple_ring_last = 0;
+__global__ void k_ple_conv_add_ring(const float * __restrict__ ring, const float * __restrict__ cw,
+                                    const float * __restrict__ hidden, const float * __restrict__ gated,
+                                    float * __restrict__ out, int filled, int cur_slot, int K, int dil,
+                                    int cap) {
+    const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= DIM) return;
+    const int c = idx;
+    double acc = 0.0;
+    for (int kk = 0; kk < K; ++kk) {
+        const int age = (K - 1 - kk) * dil;
+        if (age >= filled) continue;
+        int slot = (cur_slot - age) % cap;
+        if (slot < 0) slot += cap;
+        acc += (double)cw[(size_t)kk * DIM + c] * (double)ring[(size_t)slot * DIM + c];
+    }
+    const float a = (float)acc;
+    const float conv = a / (1.f + g_expf(-a));
+    out[idx] = hidden[idx] + gated[idx] + conv;
+}
+static void ple_insert_dev1(Block & b, State & S, float * hidden_d, const float * emb_dev, hipStream_t s) {
+    const int K = b.ple_ck, dil = P.dilation, hist = (K - 1) * dil, cap = hist + 1;
+    if (!g_ple_ring_d) HIPCHK(hipMalloc(&g_ple_ring_d, sizeof(float) * (size_t)cap * DIM));
+    if (!g_ple_ring_ready) {
+        int n = (int)S.ring.size();
+        if (n > cap) n = cap;
+        const int start = (int)S.ring.size() - n;
+        for (int j = 0; j < n; ++j)
+            HIPCHK(hipMemcpy(g_ple_ring_d + (size_t)j * DIM, S.ring[(size_t)(start + j)].data(),
+                             sizeof(float) * DIM, hipMemcpyHostToDevice));
+        g_ple_ring_filled = n;
+        g_ple_ring_last = n - 1;
+        g_ple_ring_ready = true;
+    }
+    const int cur_slot = (g_ple_ring_filled < cap) ? g_ple_ring_filled
+                                                   : ((g_ple_ring_last + 1) % cap);
+    pack_dev(emb_dev, NEMBD, 0, s);
+    gemv_dev(b.ple_key, g_aq, g_ad, g_plekey, s);
+    gemv_dev(b.ple_value, g_aq, g_ad, g_attn, s);
+    launch_hc_norm(g_plekey, b.ple_nk, g_pkn, NEMBD, s, EPS);
+    launch_hc_norm(hidden_d, b.ple_nq, g_pqn, NEMBD, s, EPS);
+    k_ple_gate_scale_fast<<<NHC, 256, 0, s>>>(g_pkn, g_pqn, g_attn, g_pg);
+    launch_hc_norm(g_pg, b.ple_nc, g_ple_ring_d + (size_t)cur_slot * DIM, NEMBD, s, EPS);
+    if (!g_ple_cw_d) {
+        std::vector<float> cw((size_t)DIM * (size_t)K, 0.f);
+        const GgufTensor * tc = sh.tensor(name_of("ple_conv1d.weight", b.il));
+        if (!dequant_row(tc->type, sh.data(*tc), cw.data(), (int)cw.size())) {
+            fprintf(stderr, "cannot dequantise the PLE conv\n");
+            exit(2);
+        }
+        std::vector<float> cwt((size_t)DIM * (size_t)K);
+        for (int c = 0; c < DIM; ++c)
+            for (int kk = 0; kk < K; ++kk) cwt[(size_t)kk * DIM + c] = cw[(size_t)c * K + kk];
+        g_ple_cw_d = dnew(cwt.size());
+        upv(cwt.data(), g_ple_cw_d, sizeof(float) * cwt.size());
+    }
+    const int filled_new = (g_ple_ring_filled < cap) ? g_ple_ring_filled + 1 : cap;
+    k_ple_conv_add_ring<<<(DIM + 255) / 256, 256, 0, s>>>(g_ple_ring_d, g_ple_cw_d, hidden_d, g_pg,
+                                                          hidden_d, filled_new, cur_slot, K, dil, cap);
+    g_ple_ring_filled = filled_new;
+    g_ple_ring_last = cur_slot;
 }
 
 // R131: the PLE block for a prefill chunk.  The per-token host `ple_insert` above does a stream sync
@@ -3136,6 +3281,9 @@ static void ffn_moe_device(Block & b, hipStream_t s, const float * shared = null
 static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, int * topk_out,
                                    hipStream_t s, const float * post_out) {
     const bool dev_chain = g_dev_chain;
+    // R161: in the device-residual chain the FFN's post-add can write the next block's input
+    // directly into `g_x` (its residual is `g_cur`, never `g_x`), removing the D2D copy.
+    float * xdst = g_dev_res ? g_x : g_xout;
     ph_begin(2);
     if (post_out && g_dev_res) {
         launch_hc_post_norm_quant(post_out, g_x, g_inj, g_cur, b.hc_ffn_norm, g_xn, NEMBD, s, EPS,
@@ -3198,7 +3346,12 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         launch_gemv_f32(b.router_f32, g_mixed, g_logits, b.router_rows, NEMBD, s);   // no round trip
     }
     const bool fused_topk_setup = dev_chain && g_dev_ffn_ok;
-    if (fused_topk_setup)
+    const bool fused_sh = fused_topk_setup && g_dev_sh;
+    if (fused_topk_setup && fused_sh)
+        launch_router_topk_setup(g_logits, g_assign, g_rweight, g_d_slot[(size_t)b.il], g_d_as_a,
+                                 g_d_as_b, g_d_wo, NEXP, KTOP, s, g_sh3, g_sh3 + FF, g_aq2, g_ad2,
+                                 FF / QK8_0);
+    else if (fused_topk_setup)
         launch_router_topk_setup(g_logits, g_assign, g_rweight, g_d_slot[(size_t)b.il], g_d_as_a,
                                  g_d_as_b, g_d_wo, NEXP, KTOP, s);
     else
@@ -3213,9 +3366,10 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
     bool post_fused = false;
     if (dev_chain) {
         if (g_dev_sh) {
-            launch_moe_swiglu_quant(g_sh3, g_sh3 + FF, g_aq2, g_ad2, 1, FF / QK8_0, s);
+            if (!fused_sh)
+                launch_moe_swiglu_quant(g_sh3, g_sh3 + FF, g_aq2, g_ad2, 1, FF / QK8_0, s);
             gemv_dev(b.sh_down, g_aq2, g_ad2, g_she, s);
-            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, g_xout, fused_topk_setup,
+            ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, xdst, fused_topk_setup,
                            aqm, adm);
             post_fused = true;
         } else {
@@ -3431,12 +3585,10 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         }
         // the second combine: the residual this block hands on
     }
-    if (!post_fused) launch_hc_post(g_ffn, g_cur, g_inj, g_xout, NEMBD, s);
+    if (!post_fused) launch_hc_post(g_ffn, g_cur, g_inj, xdst, NEMBD, s);
     ph_end(6);
     if (g_dev_res) {
-        // the next block reads `g_x`, so that is where the handoff goes (the 40-block chain is then one
-        // stream with no sync between blocks)
-        HIPCHK(hipMemcpyAsync(g_x, g_xout, sizeof(float) * DIM, hipMemcpyDeviceToDevice, s));
+        // R161: post-add already wrote the next block's residual into `g_x`; no handoff copy.
         g_dev_x_valid = true;
         return std::vector<float>();
     }
@@ -3798,6 +3950,80 @@ static inline void launch_attn_qg_qnorm_rope(const float * qg, const float * w, 
         abort();
 }
 
+// R161: qg de-interleave + q RMSNorm/rope + the query Hadamard64/Q8 pack in one wave-per-head
+// block.  Same per-head 4x64 values as k_attn_qg_qnorm_rope, then the four sibling butterflies and
+// half-wave Q8 packs that launch_hadamard64_quant used to run as a separate 64-block launch.
+__global__ void k_attn_qg_qnorm_rope_had(const float * __restrict__ qg, const float * __restrict__ w,
+                                         float * __restrict__ qnr, float * __restrict__ gate,
+                                         int8_t * __restrict__ qs, __half * __restrict__ d,
+                                         int n_heads, int t, float freq_base, int n_dims,
+                                         float eps) {
+    const int h = (int)blockIdx.x;
+    if (h >= n_heads) return;
+    const int lane = (int)threadIdx.x % WAVE;
+    constexpr int D = QD;
+    constexpr int KK = D / WAVE;
+    const float * src0 = qg + (size_t)h * 2 * D;
+    const float * gsrc = src0 + D;
+    float * dst = qnr + (size_t)h * D;
+    float * gout = gate + (size_t)h * D;
+    float v[KK];
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const int i = lane + k * WAVE;
+        const float xv = src0[i];
+        v[k] = xv;
+        s += xv * xv;
+        gout[i] = gsrc[i];
+    }
+    s = wave_sum(s, lane);
+    const float inv = rsqrtf(s / (float)D + eps);
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        const int i = lane + k * WAVE;
+        v[k] = src0[i] * inv * w[i];
+    }
+    float rot;
+    const float partner = __shfl_xor(v[0], 32);
+    if (n_dims == 64) {
+        const int local = lane & 31;
+        const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+        float theta = (float)t;
+        for (int i = 0; i < local; ++i) theta *= theta_scale;
+        const float c = cosf(theta), sn = sinf(theta);
+        if (lane < 32) rot = v[0] * c - partner * sn;
+        else rot = partner * sn + v[0] * c;
+    } else {
+        rot = v[0];
+    }
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    float vals[KK];
+    vals[0] = rot;
+#pragma unroll
+    for (int k = 1; k < KK; ++k) vals[k] = v[k];
+#pragma unroll
+    for (int k = 0; k < KK; ++k) {
+        float y = vals[k];
+#pragma unroll
+        for (int sh = 1; sh < 64; sh *= 2) {
+            const float o = __shfl_xor(y, sh);
+            y = (lane & sh) ? (o - y) : (y + o);
+        }
+        const float val = y * 0.125f;
+        dst[lane + k * 64] = val;
+        float amax = fabsf(val);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+        const float dd = amax / 127.f;
+        const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+        const int blk = (h * 4 + k) * 2 + half;
+        qs[(size_t)blk * QK8_0 + el] = (int8_t)lrintf(val * rcp);
+        if (el == 0) d[blk] = __float2half(dd);
+    }
+}
+
 // R160: fuse the post-attention Hadamard64 with the output gate + Q8 pack.  Same block-per-64-values
 // grid and the exact k_hadamard64 butterfly, then k_attn_gate_quant's sigmoid product and half-wave
 // quantisation; writes `pre` in place as before.
@@ -3834,6 +4060,61 @@ static inline void launch_attn_post_gate_quant(float * pre, const float * gate, 
     k_attn_post_gate_quant<<<n / 64, 64, 0, s>>>(pre, gate, out, qs, d, n, n / QK8_0);
 }
 
+// R161: single-token selected-attention combine4_nt + post-attention Hadamard/gate/Q8 pack fused.
+// One 64-thread block per 64-value chunk (four blocks per query head).  Each lane owns one value:
+// the 16-split softmax combine is the same per-value sequential sum as k_attn_combine4_nt (the M/S
+// weights are recomputed identically in every block), then the same 64-lane Hadamard butterfly and
+// half-wave Q8 pack as k_attn_post_gate_quant.  Avoids the 16-block combine launch and its global
+// pre round trip.
+__global__ void k_attn_combine_post_gate_quant(const float * __restrict__ pm,
+                                               const float * __restrict__ ps,
+                                               const float * __restrict__ pacc,
+                                               const float * __restrict__ gate,
+                                               float * __restrict__ pre,
+                                               float * __restrict__ out,
+                                               int8_t * __restrict__ qs,
+                                               __half * __restrict__ d,
+                                               int n, int nblk, int nsplit) {
+    const int lane = (int)threadIdx.x;
+    const int bi = (int)blockIdx.x;
+    const int ncell = 256;
+    const int head = bi / (ncell / 64);
+    const int chunk = bi - head * (ncell / 64);
+    const int dim = chunk * 64 + lane;
+    const int idx = bi * 64 + lane;
+    float M = -INFINITY;
+    for (int q = 0; q < nsplit; ++q) M = fmaxf(M, pm[head * nsplit + q]);
+    float S = 0.f, a = 0.f;
+    for (int q = 0; q < nsplit; ++q) {
+        const float w = __expf(pm[head * nsplit + q] - M);
+        S += ps[head * nsplit + q] * w;
+        a += pacc[(size_t)(head * nsplit + q) * ncell + dim] * w;
+    }
+    float y = a / S;
+    (void)chunk;
+    // Hadamard64 butterfly (same as k_attn_post_gate_quant)
+#pragma unroll
+    for (int s = 1; s < 64; s *= 2) {
+        const float o = __shfl_xor(y, s);
+        y = (lane & s) ? (o - y) : (y + o);
+    }
+    const float val = y * 0.125f;
+    pre[idx] = val;
+    const float v = val * (1.f / (1.f + __expf(-gate[idx])));
+    out[idx] = v;
+    const int half = lane >> 5;
+    const int el = lane & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int blk = bi * 2 + half;
+    if (blk >= nblk) return;
+    qs[(size_t)blk * QK8_0 + el] = (int8_t)lrintf(v * rcp);
+    if (el == 0) d[blk] = __float2half(dd);
+}
+
 // R160: two independent Hadamard64 buffers in one launch (k and v cell rotations).
 __global__ void k_hadamard64_pair(float * __restrict__ a, float * __restrict__ b, int nb) {
     const int lane = (int)threadIdx.x;
@@ -3849,6 +4130,105 @@ __global__ void k_hadamard64_pair(float * __restrict__ a, float * __restrict__ b
 }
 static inline void launch_hadamard64_pair(float * a, float * b, int nb, hipStream_t s) {
     k_hadamard64_pair<<<2 * nb, 64, 0, s>>>(a, b, nb);
+}
+
+// R161: single-token attention K side fusion.  One launch does the K RMSNorm+NEOX rope, the
+// Hadamard64 rotation of K and V, and the main KV cell Q8 write.  Grid = 2*nkv*D/64 = 16 blocks of
+// one wave (one per 64-value Hadamard chunk); K blocks recompute the head RMSNorm (same wave_sum
+// order as k_head_rmsnorm_rope), rotate chunk 0 with the same rope arithmetic, both K/V chunks run
+// the sibling butterfly, write the rotated values back to knr/vf for the optional mirror write, and
+// the two 32-value half waves pack the Q8 blocks with the same amax/127 + lrintf arithmetic as
+// kv_pack_block (fmax over the same 32 values).  The mirror kv_write_job1 (only t < mir_cap) still
+// reads the rotated buffers unchanged.
+__global__ void k_attn_kv_rotate_write(const float * __restrict__ kf, const float * __restrict__ kw,
+                                       float * __restrict__ knr, float * __restrict__ vf,
+                                       int8_t * __restrict__ kq, __half * __restrict__ kd,
+                                       int8_t * __restrict__ vq, __half * __restrict__ vd,
+                                       int nkv, int D, int T, int cell, float freq_base, float eps,
+                                       int n_dims, int pos) {
+    const int lane = (int)threadIdx.x;
+    const int bi = (int)blockIdx.x;
+    const int chunks_per_head = D / 64;
+    const int nk_chunks = nkv * chunks_per_head;
+    const bool is_v = bi >= nk_chunks;
+    const int cb = is_v ? bi - nk_chunks : bi;
+    const int head = cb / chunks_per_head;
+    const int chunk = cb - head * chunks_per_head;
+    const int off = head * D + chunk * 64;
+    const float * src = (is_v ? vf : kf) + off;
+    float val = src[lane];
+    if (!is_v) {
+        // RMSNorm of the whole head (D = 256 = 4*64), same wave64 partial tree as head_rmsnorm_rope
+        const float * hp = kf + (size_t)head * D;
+        constexpr int KK = 4;
+        float v[KK];
+        float ss = 0.f;
+#pragma unroll
+        for (int k = 0; k < KK; ++k) {
+            const float xv = hp[lane + k * 64];
+            v[k] = xv;
+            ss += xv * xv;
+        }
+        ss = wave_sum(ss, lane);
+        const float inv = rsqrtf(ss / (float)D + eps);
+#pragma unroll
+        for (int k = 0; k < KK; ++k) {
+            const int i = lane + k * 64;
+            v[k] = hp[i] * inv * kw[i];
+        }
+        if (chunk == 0) {
+            const float partner = __shfl_xor(v[0], 32);
+            const int half = n_dims / 2;
+            if (n_dims == 64) {
+                const int local = lane & 31;
+                const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+                float theta = (float)pos;
+                for (int i = 0; i < local; ++i) theta *= theta_scale;
+                const float c = cosf(theta), sn = sinf(theta);
+                const float x0 = (lane < 32) ? v[0] : partner;
+                const float x1 = (lane < 32) ? partner : v[0];
+                val = (lane < 32) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+            } else {
+                val = v[0];
+            }
+            (void)half;
+        } else {
+            val = v[chunk];
+        }
+    }
+    // Hadamard64 butterfly (same order and 0.125 scale as k_hadamard64_pair)
+    float y = val;
+#pragma unroll
+    for (int s = 1; s < 64; s *= 2) {
+        const float o = __shfl_xor(y, s);
+        y = (lane & s) ? (o - y) : (y + o);
+    }
+    val = y * 0.125f;
+    float * dst_f = (is_v ? vf : knr) + off;
+    dst_f[lane] = val;
+    // half-wave Q8 pack (same 32-value amax and rounding as kv_pack_block / kv_write_job1)
+    const int h = lane >> 5;
+    const int el = lane & 31;
+    float amax = fabsf(val);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+    const float dd = amax / 127.f;
+    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+    const int nblk = D / QK8_0;
+    const int blk = chunk * 2 + h;
+    int8_t * qdst = (is_v ? vq : kq) + ((size_t)head * T + cell) * nblk * QK8_0 + blk * QK8_0;
+    __half * ddst = (is_v ? vd : kd) + ((size_t)head * T + cell) * nblk + blk;
+    qdst[el] = (int8_t)lrintf(val * rcp);
+    if (el == 0) *ddst = __float2half(dd);
+}
+static inline void launch_attn_kv_rotate_write(const float * kf, const float * kw, float * knr,
+                                               float * vf, int8_t * kq, __half * kd, int8_t * vq,
+                                               __half * vd, int nkv, int D, int T, int cell,
+                                               float freq_base, float eps, int n_dims, int pos,
+                                               hipStream_t s) {
+    const int blocks = 2 * nkv * (D / 64);
+    k_attn_kv_rotate_write<<<blocks, 64, 0, s>>>(kf, kw, knr, vf, kq, kd, vq, vd, nkv, D, T, cell,
+                                                 freq_base, eps, n_dims, pos);
 }
 
 // Hadamard64 + Q8 pack: the same wave64 butterfly, then the two 32-value blocks it produced are
@@ -4296,10 +4676,18 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         gemv_multi1<2>(wj, aqm, adm, oj, s);
     }
     // R104: the split is a kernel, not a 64 KB round trip -- no sync, no copy, no host loop
-    launch_attn_qg_qnorm_rope(g_qg, b.q_norm, g_qnr, g_attn_gate, NQH, QD, t, ROPE_BASE, ROT, 1e-6f, s);
-    launch_head_rmsnorm_rope(g_kf, b.k_norm, g_knr, NKVH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
-    launch_hadamard64_pair(g_knr, g_vf, (NKVH * QD) / 64, s);   // the cell's rotation (R75/R76)
-    {   // the cell -- R104: one job by value, so no allocation, no upload and no sync around it
+    k_attn_qg_qnorm_rope_had<<<NQH, WAVE, 0, s>>>(g_qg, b.q_norm, g_qnr, g_attn_gate, g_aq2, g_ad2,
+                                                  NQH, t, ROPE_BASE, ROT, 1e-6f);
+    if (QD == 256 && NKVH == 2 && ROT == 64) {
+        launch_attn_kv_rotate_write(g_kf, b.k_norm, g_knr, g_vf, S.kq, S.kd, S.vq, S.vd, NKVH, QD,
+                                    S.cap, t, ROPE_BASE, 1e-6f, ROT, t, s);
+        if (S.mir_cap && t < S.mir_cap) {
+            kv_job mjob{g_knr, g_vf, S.mir_kq, S.mir_kd, S.mir_vq, S.mir_vd, t};
+            launch_kv_write_job1(mjob, NKVH, QD, S.mir_cap, s, 128);
+        }
+    } else {
+        launch_head_rmsnorm_rope(g_kf, b.k_norm, g_knr, NKVH, QD, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
+        launch_hadamard64_pair(g_knr, g_vf, (NKVH * QD) / 64, s);   // the cell's rotation (R75/R76)
         kv_job job{g_knr, g_vf, S.kq, S.kd, S.vq, S.vd, t};
         launch_kv_write_job1(job, NKVH, QD, S.cap, s, 128);
         if (S.mir_cap && t < S.mir_cap) {
@@ -4315,7 +4703,7 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         // device now -- they were a D2H copy, a host double-precision butterfly, a host pack and two H2D
         // copies, all behind a `hipStreamSynchronize`, once per token per attention layer.  The kernel's
         // fp32 butterfly agrees with the host reference to 4.8e-07 (R76), so this arm is checked by KL.
-        launch_hadamard64_quant(g_qnr, g_aq2, g_ad2, G4, s);
+        // R161: the query Hadamard64 + Q8 pack is fused into k_attn_qg_qnorm_rope_had above.
         // the split count is chosen from the cells this query actually reads, not from the cache's
         // capacity: at ten cells the 4-way split reproduces the harness's KL to the digit (9.127e-03)
         // and 16 splits -- 16 partial sums, most of them nearly empty, each rounded into ps/pacc --
@@ -4328,11 +4716,12 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
                 hot_gather(S, g_itop, t, s);
                 launch_attn_split4g_q8_nt_sel(g_aq2, g_ad2, g_hot_kq, g_hot_kd, g_hot_vq, g_hot_vd,
                                               g_pre, S.pm, S.ps, S.pacc, g_hot_ident, 2051, NQH,
-                                              NKVH, t, 1, QNB, s, 2051);
+                                              NKVH, t, 1, QNB, s, 2051, false);
             } else {
                 launch_qsa_expand_pos(g_itop, g_isel, t, 2051, 1, 2051, s);
                 launch_attn_split4g_q8_nt_sel(g_aq2, g_ad2, S.kq, S.kd, S.vq, S.vd, g_pre, S.pm, S.ps,
-                                              S.pacc, g_isel, 2051, NQH, NKVH, t, 1, QNB, s, S.cap);
+                                              S.pacc, g_isel, 2051, NQH, NKVH, t, 1, QNB, s, S.cap,
+                                              false);
             }
         } else {
             const int nsplit = (t + 1) <= 64 ? 4 : 16;
@@ -4347,8 +4736,13 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
     }
     // R116: the output gate is the q GEMV's second half, on the device, so the whole attention block is
     // issued on the stream with no round trip and no sync (it had one sync and five copies a token).
-    // R160: back out of the rotated basis + output gate + Q8 pack, one launch.
-    launch_attn_post_gate_quant(g_pre, g_attn_gate, g_gated, g_aq, g_ad, G4, s);
+    // R161: the selected-attention path folds combine4_nt into the Hadamard/gate/Q8 pack.
+    if (g_idx_on && t >= 2048)
+        k_attn_combine_post_gate_quant<<<G4 / 64, 64, 0, s>>>(S.pm, S.ps, S.pacc, g_attn_gate,
+                                                             g_pre, g_gated, g_aq, g_ad, G4,
+                                                             G4 / QK8_0, 16);
+    else
+        launch_attn_post_gate_quant(g_pre, g_attn_gate, g_gated, g_aq, g_ad, G4, s);
     gemv_dev(b.wo, g_aq, g_ad, g_attn, s);           // hc_post reads g_attn on the same stream: no sync
     if (g_dev_res) return ffn_half(b, std::vector<float>(), topk_out, s, g_attn);
     launch_hc_post(g_attn, g_x, g_inj, g_cur, NEMBD, s);
@@ -4807,6 +5201,18 @@ static void head_forward(const std::vector<float> & x, hipStream_t s) {
     launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
     gemv_dev(h_out, g_aq, g_ad, g_head, s);                    // 248320 rows
     HIPCHK(hipStreamSynchronize(s));
+}
+
+// R161: device-only head for the single-token decode loop.  `g_x` already holds the residual on the
+// device (the old path copied it to the host and immediately back), so the norm, the fused down+tail
+// Q8 pack, the fused up+hc_pre and the output GEMV stay on one stream with no mid-token host sync.
+static void head_forward_dev(hipStream_t s) {
+    launch_hc_norm_quant(g_x, h_norm, g_xn, NEMBD, s, EPS, g_aq, g_ad, 1);
+    gemv_dev(h_down, g_aq, g_ad, g_raw, s);                    // 256 rows
+    launch_hc_tail_quant(g_raw, g_loh, g_inj, 256, NHC, g_aq, g_ad, 1, s);
+    launch_hc_up_pre_quant(h_up, g_aq, g_ad, g_xn, g_mixed, NEMBD, 0.25f,
+                           g_aq + 4096, g_ad + 64, s);
+    gemv_dev(h_out, g_aq + 4096, g_ad + 64, g_head, s);        // 248320 rows
 }
 
 // R105: the head, batched.  Its output projection is 508 MB -- a fifth of the dense set -- and every
@@ -8586,7 +8992,9 @@ int main(int argc, char ** argv) {
         float * hb = dnew((size_t)mtp_k * (size_t)h_out.rows);
         for (int t = 0; t < mtp_k; ++t) bs[(size_t)t].head = hb + (size_t)t * (size_t)h_out.rows;
     }
+    g_ple_ring_ready = false;
     for (int idx = idx0;; ++idx) {
+        g_nb = 1;
         const bool from_prompt = idx < (int)ids.size();
         if (!from_prompt && next_token < 0) break;
         if (!from_prompt && mtp_k > 0) {
@@ -8724,6 +9132,8 @@ int main(int argc, char ** argv) {
         x = embed_row(tokid);
         g_dev_x_valid = false;           // a new token starts from its own embedding, not g_x (R95)
         const std::vector<float> emb = ple_row(tokid, hist);      // 2176 B off the SSD, once a token
+        if (g_dev_res && mtp_k == 0 && state_save.empty() && state_save_prompt.empty() && !trace)
+            upv(emb.data(), g_ple_emb, sizeof(float) * (size_t)NEMBD);
         if (trace && idx == 0) { trace_block = 0; trace_golden = &trace_g[0]; trace_token = idx; }
         else trace_block = -1;
         if (trace && from_prompt) {
@@ -8746,9 +9156,17 @@ int main(int argc, char ** argv) {
         const auto t_step = std::chrono::steady_clock::now();
         for (int il = 0; il < NBLK; ++il) {
             if (il == 1) {
-                if (g_dev_res) x = down(g_x, DIM);          // ple_insert reads it on the host
-                x = ple_insert(B[1], st[1], x, emb, s);
-                g_dev_x_valid = false;      // ple_insert returns a *host* vector; block 1 must upload it
+                const bool dev_ple = g_dev_res && mtp_k == 0 && state_save.empty() &&
+                                     state_save_prompt.empty() && !trace;
+                if (dev_ple) {
+                    ple_insert_dev1(B[1], st[1], g_x, g_ple_emb, s);
+                    g_dev_x_valid = true;
+                } else {
+                    g_ple_ring_ready = false;
+                    if (g_dev_res) x = down(g_x, DIM);      // ple_insert reads it on the host
+                    x = ple_insert(B[1], st[1], x, emb, s);
+                    g_dev_x_valid = false;  // ple_insert returns a *host* vector; block 1 must upload it
+                }
             }
             ph_begin(B[(size_t)il].attention ? 1 : 0);
             if (B[(size_t)il].attention) x = attn_block(B[(size_t)il], st[(size_t)il], x, idx, s, nullptr);
@@ -8759,25 +9177,29 @@ int main(int argc, char ** argv) {
             }
         }
         ph_begin(4);
-        if (g_dev_res) x = down(g_x, DIM);                  // the head reads its input on the host
-        last_x = x;
-        processed_ids.push_back(tokid);
-        const int done = (int)processed_ids.size();
-        if (!state_save_prompt.empty() && !saved_prompt && from_prompt &&
-            idx == (int)ids.size() - 1 && save_prompt_at == done) {
-            save_state_file(state_save_prompt.c_str(), ctx, pre_n, processed_ids, last_x, s);
-            saved_prompt = true;
+        const bool dev_head = g_dev_res && mtp_k == 0 && state_save.empty() &&
+                              state_save_prompt.empty() && !trace;
+        if (dev_head) {
+            head_forward_dev(s);
+        } else {
+            if (g_dev_res) x = down(g_x, DIM);              // host paths read the head input on the host
+            last_x = x;
+            processed_ids.push_back(tokid);
+            const int done = (int)processed_ids.size();
+            if (!state_save_prompt.empty() && !saved_prompt && from_prompt &&
+                idx == (int)ids.size() - 1 && save_prompt_at == done) {
+                save_state_file(state_save_prompt.c_str(), ctx, pre_n, processed_ids, last_x, s);
+                saved_prompt = true;
+            }
+            if (!state_save.empty() && !saved_final && save_final_at == done) {
+                save_state_file(state_save.c_str(), ctx, pre_n, processed_ids, last_x, s);
+                saved_final = true;
+            }
+            head_forward(x, s);
         }
-        if (!state_save.empty() && !saved_final && save_final_at == done) {
-            save_state_file(state_save.c_str(), ctx, pre_n, processed_ids, last_x, s);
-            saved_final = true;
-        }
-        head_forward(x, s);
-        ph_end(4);
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
-        if (from_prompt) t_prefill += dt; else t_decode += dt;
-        if (profile) { if (!from_prompt) per_token.push_back(dt); ph_report(); }
+        if (dev_head) processed_ids.push_back(tokid);
         if (!verify.empty() && from_prompt && idx == (int)ids.size() - 1) {
+            HIPCHK(hipStreamSynchronize(s));
             verify_logits.resize((size_t)h_out.rows);
             HIPCHK(hipMemcpy(verify_logits.data(), g_head, sizeof(float) * verify_logits.size(),
                              hipMemcpyDeviceToHost));
@@ -8793,6 +9215,7 @@ int main(int argc, char ** argv) {
                 if (!lf || !df) { fprintf(stderr, "cannot write %s\n", logits_file.c_str()); return 2; }
             }
             std::vector<float> row((size_t)h_out.rows);
+            HIPCHK(hipStreamSynchronize(s));
             HIPCHK(hipMemcpy(row.data(), g_head, sizeof(float) * row.size(), hipMemcpyDeviceToHost));
             fwrite(row.data(), sizeof(float), row.size(), lf);
             fprintf(df, "%d %d\n", idx, (int)tokid);
@@ -8807,6 +9230,12 @@ int main(int argc, char ** argv) {
         } else {
             arg = sample_host(down(g_head, (size_t)h_out.rows), temp, top_p, rng_state);
         }
+        // R161: the token's wall time includes the final sync (argmax/sample), which now is the only
+        // host wait on the device-only head path.
+        ph_end(4);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+        if (from_prompt) t_prefill += dt; else t_decode += dt;
+        if (profile) { if (!from_prompt) per_token.push_back(dt); ph_report(); }
         if (!from_prompt) {
             // R141: the token being scored is the generated token to emit; `arg` is the *next* one.
             out_ids.push_back((int32_t)tokid);

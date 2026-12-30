@@ -1379,3 +1379,34 @@ of R158; it raised 4K decode ~24% and 236K decode ~20%.
    logits with no end-to-end gain (599 -> 597 tok/s on p3155 chunk32); reverted to preserve bit-identity.
 5. **Still open:** single-stream >=110 tok/s at 256K (compute floor); 8 h soak / p99 latency (skipped);
    NemoChonk port (separate scope).
+
+## 13. Status after R161 and what is left (2026-12-30)
+
+**R161 is the third single-stream decode-latency pass; it raises 4K decode to 89-90 tok/s
+(median ~11.0-11.2 ms) and leaves the 110 tok/s gate open.**
+
+1. **Decode latency (R161, p2100 ctx4096 chunk64 state-load, 32 tokens):** R160 baseline
+   `/tmp/r27_r160` (commit `4c88344`) measures **85.7-86.0 tok/s** (median 11.53-11.62 ms/token,
+   p90 11.93-11.95) vs final R161 **89.0-90.0 tok/s** (median **10.99-11.22 ms/token**, p90
+   11.48-11.61, min 10.73-10.81); R161 moves the per-token timer to include the final sample sync,
+   so the gain is conservative.  Changes: decode-loop `g_nb = 1` fix for cached prefill;
+   `k_hc_up_pre_quant` 8-lane groups; direct `g_x` residual handoff in `ffn_half`; device-only
+   head `head_forward_dev` with no mid-token sync; single-token device PLE persistent circular ring
+   (`ple_insert_dev1` + `k_ple_conv_add_ring`) and shared-staged 4-block gate kernel
+   (`k_ple_gate_scale_fast`, 107 -> 52.55 us) plus bit-exact glibc `expf` port (`g_expf`, fixes the
+   1-ulp device/host `expf` mismatch caught by p275 hybrid logits); router+shared-expert
+   swiglu+Q8 fusion (40 fewer launches/token); attention K rotate/write fusion
+   (`k_attn_kv_rotate_write`), query qnorm+rope+Hadamard/Q8 fusion (`k_attn_qg_qnorm_rope_had`), and
+   selected-attention combine+post-gate fusion (`k_attn_combine_post_gate_quant`).  Rejected/probed:
+   hc_down tail grid rewrite (logit diff 0.292), hc_up prefetch, gsz=2 attention, Q-head query hoist,
+   host PLE gate variants (worse p90), QSA hybrid bitonic sort (16.27 vs 16.30 us), deep GEMV grid
+   300 vs 360 (14.07 vs 14.32 us, ~10 us/token not worth dispatch change), router shuffle-reduction
+   candidate (not integrated).  Still below 110 tok/s; remaining budget is dense GEMV / attention /
+   GDN compute and the 248320-row head (~0.66-0.72 ms/token).
+2. **Gates:** `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** unchanged;
+   chunk 64/128/256 p3155 `--dump-logits` `cmp` identical to `/tmp/ref{64,128,256}.bin`; hybrid
+   `--arena-slabs 1` p275 chunk8 tokens2 identical to `/tmp/hy_new.bin`; p275 chunk 8/16/64 and p2100
+   state-load logits match R160 baseline; `make smoke` rc 0; `r26_forward` **549/549**; single-MTP vs
+   non-MTP text identical.  Not re-measured: long-context 236K and serve/batch (R160 values above).
+3. **Still open:** single-stream >=110 tok/s at 4K and 256K (compute floor; 256K long-context
+   re-measure pending); 8 h soak / p99 latency; NemoChonk port.

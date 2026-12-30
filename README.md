@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R160);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R161);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R160)
+## Status (R161)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -34,11 +34,16 @@ not yet implemented in this qwen4exp runner.
   micro-fusions, QSA single-block top-k for `n_pool <= 2048`, HC-down 52x320
   grid) raises 4K p2100 decode **~81-82 -> ~85-87 tok/s** (median ~12.0 ->
   ~11.2-11.3 ms/token), with chunk logits still bit-identical after fixing
-  shared sort barriers.
+  shared sort barriers.  R161 (decode pass 3: device head + final-sync timing,
+  device PLE persistent ring + shared-staged gate + bit-exact glibc expf port,
+  router/shared swiglu fusion, attention K-rotate/write, qg+qnorm+rope+Hadamard,
+  and selected-attention combine+post-gate fusions) raises 4K p2100 decode
+  **~86 -> 89-90 tok/s** (median ~11.5 -> **~11.0-11.2 ms/token**, p90 ~11.5),
+  with chunk 64/128/256, hybrid p275 and state-load logits bit-identical to R160.
 - **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
   tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
-  direct-mapped hot cache of QSA-selected blocks.  **~77-87 tok/s** single-seq
-  at 4K-256K (R160 ~85-87 at 4K, R159 82.0 ctx 8192 and R160 79.5 on the 236K prompt;
+  direct-mapped hot cache of QSA-selected blocks.  **~77-90 tok/s** single-seq
+  at 4K-256K (R161 89-90 at 4K, R160 ~85-87, R159 82.0 ctx 8192 and R160 79.5 on the 236K prompt;
   R158 was 66.6/66.9/64.5; R154's pre-R156 236K number was 45.2), **114.1 tok/s
   aggregate** batch 4 p1820 ctx 256K, **106.8 tok/s aggregate** batch 2 fox
   ctx 256K (was 35.2).  Host-KV
