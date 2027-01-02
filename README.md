@@ -83,7 +83,13 @@ MTP head separate 3.51 GB); M1 groundwork `include/gfx906-qwen4/mxfp4.hpp` +
   RAM/disk spill, disk metadata indexed across restarts, shared-prefix reuse,
   bounded memory), mixed prefill+decode passes, SSE streaming with client
   cancellation, OpenAI `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
-  structured error/health/stats. Cached 3664-token extension: 3.957 s ->
+  structured error/health/stats. Chat completions render the pack's Qwen4
+  `chat_template.jinja` (effort header, tools envelope, reasoning/tool history;
+  matches 15/15 Strata golden cases), split generated `<think>` into
+  `reasoning_content`, parse Qwen3-Coder XML `tool_calls` in non-stream and SSE
+  responses, stop on Qwen4 EOS with `finish_reason` stop/tool_calls/length, and
+  the `qwen` alias now defaults to this native engine (`QWEN4_ENGINE=llama`
+  fallback). Cached 3664-token extension: 3.957 s ->
   **0.215 s** wall; 30 s soak 213 requests / 0 errors / stable fds (8 h soak
   still open).  Lone vs two concurrent requests produced identical greedy
   output texts in the R154 determinism check (snapshots replay stored state,

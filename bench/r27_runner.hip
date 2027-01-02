@@ -71,6 +71,7 @@
 #include "gfx906-qwen4/q4k.hpp"
 #include "gfx906-qwen4/ctx.hpp"
 #include "gfx906-qwen4/tokenizer.hpp"
+#include "gfx906-qwen4/chat.hpp"
 
 using namespace gfx906_qwen4;
 
@@ -6534,6 +6535,8 @@ struct BJob {
     int n_predict = 32;
     float temp = 0.f, top_p = 0.9f;
     bool stream = false, chat = false;
+    bool eos_hit = false;              // stop token generated: finish_reason stop/tool_calls
+    chat::ChatContext chat_ctx;        // Qwen4 template options + tool schemas for the parser
     std::atomic<bool> cancelled{false};
 
     int pool = -1;
@@ -6616,7 +6619,15 @@ static void serve_send_json(int fd, int status, const std::string & resp) {
 static void bjob_push_out(const std::shared_ptr<BJob> & job, int32_t tok) {
     {
         std::lock_guard<std::mutex> lk(job->m);
-        job->out.push_back(tok);
+        if (job->eos_hit) return;
+        if (chat::is_stop_token(tok)) {
+            // Qwen4 <|im_end|>/<|endoftext|>: stop before appending, and make the normal
+            // out.size() >= n_predict check complete the job on this step.
+            job->eos_hit = true;
+            job->n_predict = (int)job->out.size();
+        } else {
+            job->out.push_back(tok);
+        }
     }
     job->cv.notify_all();
 }
@@ -6627,57 +6638,41 @@ static bool json_get_bool(const std::string & body, const std::string & key, boo
     if (body.compare(p, 5, "false") == 0) { out = false; return true; }
     return false;
 }
-// Minimal ChatML message serializer for /v1/chat/completions: each object needs string
-// `role` and `content`, and the prompt ends with the assistant generation header.
-static bool json_get_chat_prompt(const std::string & body, std::string & prompt) {
-    size_t p;
-    if (!json_find_key(body, "messages", p) || p >= body.size() || body[p] != '[') return false;
-    ++p;
-    prompt.clear();
-    int count = 0;
-    for (;;) {
-        while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' ||
-                                   body[p] == '\n' || body[p] == ',')) ++p;
-        if (p >= body.size()) return false;
-        if (body[p] == ']') { ++p; break; }
-        if (body[p] != '{') return false;
-        const size_t start = p;
-        int depth = 0;
-        bool instr = false, esc = false;
-        size_t end = std::string::npos;
-        for (; p < body.size(); ++p) {
-            const char c = body[p];
-            if (instr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') instr = false;
-            } else {
-                if (c == '"') instr = true;
-                else if (c == '{') ++depth;
-                else if (c == '}') { --depth; if (depth == 0) { end = p; break; } }
-            }
+// Qwen4 chat response serialization (OpenAI chat.completion / chat.completion.chunk).
+static std::string chat_message_json(const chat::ParsedOutput & po) {
+    std::string m = "{\"role\":\"assistant\",\"content\":\"" + json_escape(po.content) + "\"";
+    if (!po.reasoning.empty())
+        m += ",\"reasoning_content\":\"" + json_escape(po.reasoning) + "\"";
+    if (!po.tool_calls.empty()) {
+        m += ",\"tool_calls\":[";
+        for (size_t i = 0; i < po.tool_calls.size(); ++i) {
+            if (i) m += ",";
+            const auto & tc = po.tool_calls[i];
+            m += "{\"id\":\"" + json_escape(tc.id) + "\",\"type\":\"function\","
+                 "\"function\":{\"name\":\"" + json_escape(tc.name) +
+                 "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}";
         }
-        if (end == std::string::npos) return false;
-        const std::string obj = body.substr(start, end - start + 1);
-        std::string role, content;
-        if (!json_get_string(obj, "role", role) || role.empty()) role = "user";
-        if (!json_get_string(obj, "content", content)) {
-            // OpenAI vision/content-part form: concatenate every "text" string in the object.
-            size_t search = 0, q = 0;
-            while (search < obj.size() && json_find_key(obj.substr(search), "text", q)) {
-                const size_t abs = search + q;
-                std::string part;
-                if (json_parse_string_at(obj, abs, part)) content += part;
-                search = abs + 4;
-            }
-        }
-        prompt += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
-        ++count;
-        p = end + 1;
+        m += "]";
     }
-    if (count == 0) return false;
-    prompt += "<|im_start|>assistant\n";
-    return true;
+    m += "}";
+    return m;
+}
+static std::string chat_tool_delta_json(const chat::ParsedToolCall & tc, int index) {
+    return "{\"tool_calls\":[{\"index\":" + std::to_string(index) +
+           ",\"id\":\"" + json_escape(tc.id) + "\",\"type\":\"function\","
+           "\"function\":{\"name\":\"" + json_escape(tc.name) +
+           "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}]}";
+}
+static std::string chat_sse_frame(uint64_t jobid, const std::string & delta_json,
+                                  const char * finish_reason) {
+    std::string f = "data: {\"id\":\"chatcmpl-" + std::to_string(jobid) +
+                    "\",\"object\":\"chat.completion.chunk\",\"created\":0,"
+                    "\"model\":\"qwen4\",\"choices\":[{\"index\":0,\"delta\":" +
+                    delta_json + ",\"finish_reason\":";
+    if (finish_reason && *finish_reason) f += std::string("\"") + finish_reason + "\"";
+    else f += "null";
+    f += "}]}\n\n";
+    return f;
 }
 
 static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
@@ -6765,10 +6760,14 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
         job->temp = def_temp; job->top_p = def_top_p; job->n_predict = 32;
         job->chat = is_chat;
         bool have_ids = false, have_prompt = false;
+        std::string chat_err;
         if (is_chat) {
-            have_prompt = json_get_chat_prompt(body, job->prompt);
-            if (!have_prompt) json_get_string(body, "prompt", job->prompt);
-            have_prompt = !job->prompt.empty();
+            chat::ChatRequest creq;
+            if (chat::parse_chat_request(body, creq, chat_err)) {
+                job->prompt = std::move(creq.prompt);
+                job->chat_ctx = std::move(creq.ctx);
+                have_prompt = !job->prompt.empty();
+            }
         } else {
             have_ids = json_get_ids(body, "ids", job->ids);
             have_prompt = !have_ids && json_get_string(body, "prompt", job->prompt);
@@ -6783,7 +6782,10 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
         json_get_bool(body, "stream", job->stream);
         json_get_string(body, "session", job->skey);
         if (job->skey.empty()) json_get_string(body, "cache_key", job->skey);
-        if (!have_ids && !have_prompt) {
+        if (is_chat && !chat_err.empty()) {
+            status = 400;
+            resp = serve_error_body("invalid_request_error", chat_err.c_str());
+        } else if (!have_ids && !have_prompt) {
             status = 400;
             resp = serve_error_body("invalid_request_error",
                                     is_chat ? "missing messages" : "missing prompt or ids");
@@ -6808,10 +6810,18 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
             };
             const bool stream = job->stream;
             bool sse_started = false;
+            bool eos_hit = false;
+            int stream_tool_idx = 0;
+            chat::StreamParser chat_sp(job->chat_ctx);
             size_t emitted_tokens = 0;
             std::string emitted_text;
             const char * obj_name = is_chat ? "chat.completion.chunk" : "text_completion";
             const std::string id_prefix = is_chat ? "chatcmpl-" : "cmpl-";
+            auto send_delta_frame = [&](const std::string & delta_json,
+                                        const char * finish_reason) -> bool {
+                std::string frame = chat_sse_frame(job->id, delta_json, finish_reason);
+                return serve_send_raw(fd, frame.data(), frame.size());
+            };
             for (;;) {
                 bool done = false;
                 int jstatus = 200;
@@ -6824,6 +6834,7 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
                                          [&] { return job->done || job->out.size() > emitted_tokens ||
                                                       job->cancelled.load(); });
                         done = job->done;
+                        eos_hit = job->eos_hit;
                         jstatus = job->status;
                         jresp = job->resp;
                         if (job->out.size() > emitted_tokens || done) out_copy = job->out;
@@ -6831,6 +6842,7 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
                         job->cv.wait_for(lk, std::chrono::milliseconds(40),
                                          [&] { return job->done || job->cancelled.load(); });
                         done = job->done;
+                        eos_hit = job->eos_hit;
                         jstatus = job->status;
                         jresp = job->resp;
                     }
@@ -6852,45 +6864,71 @@ static void serve_conn_thread(int fd, float def_temp, float def_top_p) {
                             "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
                         if (!serve_send_raw(fd, hdr, strlen(hdr))) { cancel(); close(fd); return; }
                         sse_started = true;
+                        if (is_chat && !send_delta_frame("{\"role\":\"assistant\"}", nullptr)) {
+                            cancel(); close(fd); return;
+                        }
                     }
-                    if (sse_started && out_copy.size() > emitted_tokens) {
-                        std::string full = g_srv_tok ? g_srv_tok->decode(out_copy) : std::string();
-                        if (full.size() > emitted_text.size()) {
-                            std::string delta = full.substr(emitted_text.size());
-                            emitted_text = full;
-                            std::string frame;
-                            frame.reserve(delta.size() * 4 + 256);
+                    if (sse_started && (done || out_copy.size() > emitted_tokens)) {
+                        if (is_chat) {
+                            std::string full = g_srv_tok ? g_srv_tok->decode(out_copy) : std::string();
+                            chat::ChatDelta cd = chat_sp.feed(full, done);
+                            if (!cd.reasoning.empty()) {
+                                if (!send_delta_frame("{\"reasoning_content\":\"" +
+                                                      json_escape(cd.reasoning) + "\"}", nullptr)) {
+                                    cancel(); close(fd); return;
+                                }
+                            }
+                            if (!cd.content.empty()) {
+                                if (!send_delta_frame("{\"content\":\"" +
+                                                      json_escape(cd.content) + "\"}", nullptr)) {
+                                    cancel(); close(fd); return;
+                                }
+                            }
+                            for (const auto & tc : cd.tool_calls) {
+                                if (!send_delta_frame(chat_tool_delta_json(tc, stream_tool_idx++), nullptr)) {
+                                    cancel(); close(fd); return;
+                                }
+                            }
+                        } else {
+                            std::string full = g_srv_tok ? g_srv_tok->decode(out_copy) : std::string();
+                            if (full.size() > emitted_text.size()) {
+                                std::string delta = full.substr(emitted_text.size());
+                                emitted_text = full;
+                                std::string frame;
+                                frame.reserve(delta.size() * 4 + 256);
+                                frame += "data: {\"id\":\"";
+                                frame += id_prefix;
+                                frame += std::to_string(job->id);
+                                frame += "\",\"object\":\"";
+                                frame += obj_name;
+                                frame += "\",\"created\":0,\"model\":\"qwen4\",\"choices\":[{\"index\":0,";
+                                frame += "\"text\":\"" + json_escape(delta) +
+                                         "\",\"finish_reason\":null}]}\n\n";
+                                if (!serve_send_raw(fd, frame.data(), frame.size())) {
+                                    cancel(); close(fd); return;
+                                }
+                            }
+                        }
+                        emitted_tokens = out_copy.size();
+                    }
+                    if (done) {
+                        const char * fr = eos_hit
+                            ? (chat_sp.tool_call_count() > 0 ? "tool_calls" : "stop") : "length";
+                        std::string frame;
+                        if (is_chat) {
+                            frame = chat_sse_frame(job->id, "{}", fr);
+                        } else {
+                            frame.reserve(256);
                             frame += "data: {\"id\":\"";
                             frame += id_prefix;
                             frame += std::to_string(job->id);
                             frame += "\",\"object\":\"";
                             frame += obj_name;
                             frame += "\",\"created\":0,\"model\":\"qwen4\",\"choices\":[{\"index\":0,";
-                            if (is_chat)
-                                frame += "\"delta\":{\"content\":\"" + json_escape(delta) +
-                                         "\"},\"finish_reason\":null}]}\n\n";
-                            else
-                                frame += "\"text\":\"" + json_escape(delta) +
-                                         "\",\"finish_reason\":null}]}\n\n";
-                            if (!serve_send_raw(fd, frame.data(), frame.size())) {
-                                cancel(); close(fd); return;
-                            }
+                            frame += "\"text\":\"\",\"finish_reason\":\"";
+                            frame += fr;
+                            frame += "\"}]}\n\n";
                         }
-                        emitted_tokens = out_copy.size();
-                    }
-                    if (done) {
-                        std::string frame;
-                        frame.reserve(256);
-                        frame += "data: {\"id\":\"";
-                        frame += id_prefix;
-                        frame += std::to_string(job->id);
-                        frame += "\",\"object\":\"";
-                        frame += obj_name;
-                        frame += "\",\"created\":0,\"model\":\"qwen4\",\"choices\":[{\"index\":0,";
-                        if (is_chat)
-                            frame += "\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
-                        else
-                            frame += "\"text\":\"\",\"finish_reason\":\"length\"}]}\n\n";
                         frame += "data: [DONE]\n\n";
                         serve_send_raw(fd, frame.data(), frame.size());
                         close(fd);
@@ -7048,10 +7086,27 @@ static void serve_http_cont(int port, Tokenizer & tok, float def_temp, float def
                     toks_json += b;
                 }
             }
-            job->resp = std::string("{\"content\":\"") + json_escape(text) +
-                        "\",\"choices\":[{\"text\":\"" + json_escape(text) +
-                        "\",\"index\":0,\"finish_reason\":\"length\"}],\"tokens\":[" + toks_json +
-                        "]," + stats + ",\"session\":\"" + json_escape(job->skey) + "\"}";
+            char usage[160];
+            snprintf(usage, sizeof usage,
+                     "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}",
+                     job->ids.size(), job->out.size(), job->ids.size() + job->out.size());
+            if (job->chat) {
+                chat::ParsedOutput po = chat::parse_chat_output(text, job->chat_ctx);
+                const char * fr = job->eos_hit
+                    ? (po.tool_calls.empty() ? "stop" : "tool_calls") : "length";
+                job->resp = std::string("{\"id\":\"chatcmpl-") + std::to_string(job->id) +
+                            "\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"qwen4\","
+                            "\"choices\":[{\"index\":0,\"message\":" + chat_message_json(po) +
+                            ",\"finish_reason\":\"" + fr + "\"}]" + "," + usage + ",\"tokens\":[" +
+                            toks_json + "]," + stats + ",\"session\":\"" + json_escape(job->skey) + "\"}";
+            } else {
+                const char * fr = job->eos_hit ? "stop" : "length";
+                job->resp = std::string("{\"content\":\"") + json_escape(text) +
+                            "\",\"choices\":[{\"text\":\"" + json_escape(text) +
+                            "\",\"index\":0,\"finish_reason\":\"" + fr + "\"}]," + usage +
+                            ",\"tokens\":[" + toks_json + "]," + stats +
+                            ",\"session\":\"" + json_escape(job->skey) + "\"}";
+            }
             if (job->skey.empty())
                 printf("serve: prompt=%zu cached=%d prefill=%.0f ms decode=%.0f ms gen=%zu q=%.0f ms\n",
                        job->ids.size(), job->cached, job->t_pre * 1e3, job->t_dec * 1e3,
