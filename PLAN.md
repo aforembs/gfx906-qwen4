@@ -1437,6 +1437,16 @@ open.**
 3. **Gates:** `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** unchanged;
    `r26_forward` **549/549**; `make smoke` rc 0; chunk64 p3155 tokens2 `cmp` identical to
    `/tmp/ref64.bin`; p2100 state-load tokens2 `cmp` identical to `/tmp/state_ref.bin`.
-4. **Still open:** single-stream >= 110 tok/s at 4K and 256K (compute floor); re-measure chunk
-   128/256, hybrid p275, long-context 236K and serve/batch on the final tree; 8 h soak / p99
-   latency; NemoChonk port.
+4. **Still open:** single-stream >= 110 tok/s at 4K and 256K (compute floor); 8 h soak / p99
+   latency; NemoChonk port.  **Deferred re-runs done (2027-01-02):** final R162 tree chunk
+   64/128/256 + hybrid p275 bit-identical to R161; batch4 p275 833 tok/s prefill / 176.9 tok/s
+   decode aggregate (text identical, R161 829/151.8); serve 4 concurrent requests all exact;
+   236625-token ctx262144 chunk256 prefill **515.420 s = 459 tok/s**, decode 16 tokens
+   **85.3 tok/s** (median 11.65 ms/token, p90 12.26; R160 474 tok/s, 79.5 tok/s).
+   NemoChonk **M0 done, M1 started** (2027-01-02): `tools/nemochonk_audit.py` audits the 2
+   shards + MTP (1048 tensors, 53.36 GB: 47.916 GB MXFP4 routed experts, 5.261 GB Q8_0,
+   0.187 GB F32; 40 blocks: 32 GDP / 8 MQA+DSA / 28 MoE / 4 dense FFN / 8 GDP-only; 3-stream
+   HC; latent 768; sigmoid top-10 scale 3.16); `NEMOCHONK.md` records the reference graph,
+   reuse map and M1-M4 milestones; `include/gfx906-qwen4/mxfp4.hpp` (17-byte block layout +
+   host/device reference decode, local smoke OK) and `include/gfx906-qwen4/nemochonk.hpp`
+   (independent geometry/layer-pattern contract, smoke OK).  No NemoChonk inference yet.

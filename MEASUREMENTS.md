@@ -10370,4 +10370,15 @@ desktop-starvation / GPU-hang hazards found while profiling.**
   `r26_forward` **549/549**; `make smoke` rc 0; p3155 chunk64 tokens2 `--dump-logits` `cmp`
   **IDENTICAL** to `/tmp/ref64.bin`; p2100 state-load tokens2 `cmp` **IDENTICAL** to
   `/tmp/state_ref.bin`.  Not re-measured this rung: chunk 128/256, hybrid p275, long-context 236K
-  prefill/decode and serve/batch (R160/R161 values above).
+  prefill/decode and serve/batch (R160/R161 values above).  **Follow-up (2027-01-02):** final-tree
+  deferred re-runs: chunk 64/128/256 p3155 tokens2 `cmp` identical to R161 (prefill 788/873/887
+  tok/s at ctx8192); hybrid p275 chunk8 tokens2 identical to R161; batch4 p275 ctx2048 chunk64
+  prefill 833 tok/s agg / decode 176.9 tok/s agg (R161 829/151.8, text identical); server 4
+  concurrent requests on ctx2048 chunk256 max-batch4 all rc0/text identical, repeat session 194 ms;
+  long-context 236625-token prompt at ctx 262144 chunk256: prefill **515.420 s = 459 tok/s**
+  (R160 498.710 s = 474 tok/s, run-to-run drift), decode 16 tokens **85.3 tok/s** (median
+  **11.65 ms/token**, p90 12.26, min 11.33, max 12.30; R160 79.5 tok/s / 12.31 ms median);
+  stages: gdn 0.5, attn 0.4, routed 1.0, head 9.1-9.8, router 0.2-0.3, in-spans 11.6 ms.
+  NemoChonk M0 survey added in `NEMOCHONK.md` + `tools/nemochonk_audit.py`; M1 started with
+  `include/gfx906-qwen4/mxfp4.hpp` (block layout + reference decode, smoke OK) and
+  `include/gfx906-qwen4/nemochonk.hpp` (geometry/layer-pattern contract, smoke OK).

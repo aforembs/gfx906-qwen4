@@ -7,7 +7,10 @@ top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
-not yet implemented in this qwen4exp runner.
+not yet implemented in this qwen4exp runner.  NemoChonk survey M0 is started in
+`NEMOCHONK.md` + `tools/nemochonk_audit.py` (1048 tensors/53.36 GB, 47.9 GB MXFP4 experts,
+MTP head separate 3.51 GB); M1 groundwork `include/gfx906-qwen4/mxfp4.hpp` +
+`include/gfx906-qwen4/nemochonk.hpp`; inference not yet ported.
 
 ## Status (R162)
 
