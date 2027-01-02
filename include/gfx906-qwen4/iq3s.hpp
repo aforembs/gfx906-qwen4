@@ -316,7 +316,12 @@ void k_gemv_moe_union_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
 
     const int2 sel = assign[a];
     const int super_row = nblk / IQ3S_SUPER;
-    const iq3s_block * wbase = W + (size_t)sel.x * rows * super_row;
+    // R162: the lane's super-block column and 32-value sub-block j are constant over rows; hoist
+    // them out of the row loop so the inner access is a constant offset from the row pointer.
+    const int j_lane = ll % IQ3S_SUPER;
+    const int sblk_lane = ll / IQ3S_SUPER;
+    constexpr int SB_STEP = LPR / IQ3S_SUPER;
+    const iq3s_block * wbase = W + ((size_t)sel.x * (size_t)rows) * (size_t)super_row + sblk_lane;
     float * obase = out + (size_t)a * rows;
 
     int aq[SLOTS][8];
@@ -347,11 +352,10 @@ void k_gemv_moe_union_iq3s(const iq3s_block * __restrict__ W, const int8_t * __r
             for (int s = 0; s < SLOTS; ++s) {
                 const int b = ll + s * LPR;
                 if (b >= nblk) continue;                  // predicated, not a wave exit
-                const iq3s_block & blk = wr[b / IQ3S_SUPER];
-                const int j = b % IQ3S_SUPER;
-                const float db = __half2float(blk.d) * asc[s] * iq3s_scale(blk, j);
-                acc += db * (float)dot32_iq3s(blk.qs + 8 * j, blk.qh[j], blk.signs + 4 * j, aq[s],
-                                              grid, sgn);
+                const iq3s_block & blk = wr[s * SB_STEP];
+                const float db = __half2float(blk.d) * asc[s] * iq3s_scale(blk, j_lane);
+                acc += db * (float)dot32_iq3s(blk.qs + 8 * j_lane, blk.qh[j_lane],
+                                              blk.signs + 4 * j_lane, aq[s], grid, sgn);
             }
             const float v = (LPR == WAVE) ? wave_sum(acc, ll)
                        : (LPR == WAVE / 2) ? half_wave_sum(acc) : lpr_sum<LPR>(acc);
@@ -418,8 +422,11 @@ inline void launch_gemv_moe_union_iq3s_arm(const void * W, const void * Aq, cons
             (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
         return;
     }
-    const dim3 grid(moe_union_bx(rows, nassign, 4, 256 / LPR), nassign);
-    k_gemv_moe_union_iq3s<SLOTS, LPR><<<grid, 256, 0, s>>>(
+    // R162: three rows a group-iteration, not four, at single-token nassign 8: it spreads 512-row
+    // gate/up (bx 22) and 2048-row down (bx 22) over more blocks in one pass, interleaved microbench
+    // ~11% faster than ROWS4/bx16 on both shapes; same per-row lane/reduction order, bit-identical.
+    const dim3 grid(moe_union_bx(rows, nassign, 3, 256 / LPR), nassign);
+    k_gemv_moe_union_iq3s<SLOTS, LPR, 3><<<grid, 256, 0, s>>>(
         (const iq3s_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
 }
 

@@ -320,12 +320,11 @@ void k_gemv_iq2xxs(const iq2xxs_block * __restrict__ W, const int8_t * __restric
     }
 }
 
-template <int SLOTS, int LPR = WAVE, int GS = 1, int ABL = 0>
+template <int SLOTS, int LPR = WAVE, int GS = 1, int ABL = 0, int ROWS = 4>
 __global__ __launch_bounds__(256, 2)
 void k_gemv_moe_union_iq2xxs(const iq2xxs_block * __restrict__ W, const int8_t * __restrict__ Aq,
                              const __half * __restrict__ Ad, float * __restrict__ out,
                              const int2 * __restrict__ assign, int rows, int nblk) {
-    constexpr int ROWS = 4;
     constexpr int NGRP = 256 / LPR;
     const int ll = threadIdx.x % LPR;
     const int grp = threadIdx.x / LPR;
@@ -420,6 +419,12 @@ template <int LPR, int SLOTS, int GS = 1, int ABL = 0>
 inline void launch_gemv_moe_union_iq2xxs_arm(const void * W, const void * Aq, const void * Ad,
                                              float * out, const int2 * assign, int rows, int nblk,
                                              int nassign, hipStream_t s) {
+    if (nassign < 32) {   // R162: see iq3s.hpp
+        const dim3 grid(moe_union_bx(rows, nassign, 3, 256 / LPR), nassign);
+        k_gemv_moe_union_iq2xxs<SLOTS, LPR, GS, ABL, 3><<<grid, 256, 0, s>>>(
+            (const iq2xxs_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);
+        return;
+    }
     const dim3 grid(moe_union_bx(rows, nassign, 4, 256 / LPR), nassign);   // R120/R159: see q8.hpp
     k_gemv_moe_union_iq2xxs<SLOTS, LPR, GS, ABL><<<grid, 256, 0, s>>>(
         (const iq2xxs_block *)W, (const int8_t *)Aq, (const __half *)Ad, out, assign, rows, nblk);

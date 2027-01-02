@@ -2301,9 +2301,10 @@ __global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half *
         as = __half2float(Ad[me]);
     }
     const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int rid = q * 64 + grp;
+    {
+        // R162: 1024 threads -> one row a group (rid 0..127) instead of two serial rows; same
+        // 8-lane row layout and lpr_sum<8> order, bit-identical, doubles wave occupancy.
+        const int rid = grp;
         const int row = (rid >> 5) * n_embd + base + (rid & 31);
         float acc = 0.f;
         if (ok) {
@@ -2338,8 +2339,8 @@ __global__ void k_hc_up_pre_quant(const int8_t * __restrict__ Wq, const __half *
 static inline void launch_hc_up_pre_quant(const DT & W, const int8_t * Aq, const __half * Ad,
                                           const float * xn, float * mixed, int n_embd, float scale,
                                           int8_t * qs, __half * d, hipStream_t s) {
-    k_hc_up_pre_quant<<<64, 512, 0, s>>>(W.q, W.d, Aq, Ad, xn, mixed, n_embd, scale, qs, d,
-                                         W.nblk);
+    k_hc_up_pre_quant<<<64, 1024, 0, s>>>(W.q, W.d, Aq, Ad, xn, mixed, n_embd, scale, qs, d,
+                                          W.nblk);
 }
 
 // R158: fused hc_tail + Q8 quantiser for `loh` (256 values, 8 blocks).  One 256-thread block a token:
@@ -2474,9 +2475,10 @@ __global__ void k_hc_down_tail_quant(const int8_t * __restrict__ Wq, const __hal
 static inline void launch_hc_down_tail_quant(const DT & W, const int8_t * Aq, const __half * Ad,
                                              float * raw, float * lo, float * inj, int8_t * qs,
                                              __half * d, int * ctr, hipStream_t s) {
-    // R160: 52 blocks x 5 waves = 260 rows exactly, at most one block a CU (was 65 blocks x 4 waves,
-    // leaving 5 CUs to run a second block serially).
-    k_hc_down_tail_quant<<<52, 320, 0, s>>>(W.q, W.d, Aq, Ad, raw, lo, inj, qs, d, ctr, W.rows,
+    // R162: 65 blocks x 4 waves = 260 rows (was 52 x 320): fills all 60 CUs once, no partial
+    // waves, and keeps the 256-thread staging/tail epilogue unchanged.  Cold-window interleaved
+    // microbench 52x320 ~19.0 us -> 65x256 ~17.5 us; bit-identical arithmetic.
+    k_hc_down_tail_quant<<<65, 256, 0, s>>>(W.q, W.d, Aq, Ad, raw, lo, inj, qs, d, ctr, W.rows,
                                             W.nblk);
 }
 
@@ -3018,8 +3020,11 @@ static void ple_insert_dev1(Block & b, State & S, float * hidden_d, const float 
     const int cur_slot = (g_ple_ring_filled < cap) ? g_ple_ring_filled
                                                    : ((g_ple_ring_last + 1) % cap);
     pack_dev(emb_dev, NEMBD, 0, s);
-    gemv_dev(b.ple_key, g_aq, g_ad, g_plekey, s);
-    gemv_dev(b.ple_value, g_aq, g_ad, g_attn, s);
+    {
+        const DT * wj[2] = {&b.ple_key, &b.ple_value};
+        float * oj[2] = {g_plekey, g_attn};
+        gemv_multi1<2>(wj, g_aq, g_ad, oj, s);
+    }
     launch_hc_norm(g_plekey, b.ple_nk, g_pkn, NEMBD, s, EPS);
     launch_hc_norm(hidden_d, b.ple_nq, g_pqn, NEMBD, s, EPS);
     k_ple_gate_scale_fast<<<NHC, 256, 0, s>>>(g_pkn, g_pqn, g_attn, g_pg);
@@ -3347,10 +3352,15 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
     }
     const bool fused_topk_setup = dev_chain && g_dev_ffn_ok;
     const bool fused_sh = fused_topk_setup && g_dev_sh;
+    const bool fused_shd = fused_sh && g_nb == 1 && b.sh_down.rows == NEMBD &&
+                           b.sh_down.nblk <= 16;
     if (fused_topk_setup && fused_sh)
         launch_router_topk_setup(g_logits, g_assign, g_rweight, g_d_slot[(size_t)b.il], g_d_as_a,
                                  g_d_as_b, g_d_wo, NEXP, KTOP, s, g_sh3, g_sh3 + FF, g_aq2, g_ad2,
-                                 FF / QK8_0);
+                                 FF / QK8_0,
+                                 fused_shd ? b.sh_down.q : nullptr,
+                                 fused_shd ? b.sh_down.d : nullptr,
+                                 g_aq2, g_ad2, g_she, b.sh_down.rows, b.sh_down.nblk);
     else if (fused_topk_setup)
         launch_router_topk_setup(g_logits, g_assign, g_rweight, g_d_slot[(size_t)b.il], g_d_as_a,
                                  g_d_as_b, g_d_wo, NEXP, KTOP, s);
@@ -3368,7 +3378,7 @@ static std::vector<float> ffn_half(Block & b, const std::vector<float> & cur, in
         if (g_dev_sh) {
             if (!fused_sh)
                 launch_moe_swiglu_quant(g_sh3, g_sh3 + FF, g_aq2, g_ad2, 1, FF / QK8_0, s);
-            gemv_dev(b.sh_down, g_aq2, g_ad2, g_she, s);
+            if (!fused_shd) gemv_dev(b.sh_down, g_aq2, g_ad2, g_she, s);
             ffn_moe_device(b, s, g_she, g_sh3 + 2 * FF, g_cur, g_inj, xdst, fused_topk_setup,
                            aqm, adm);
             post_fused = true;
@@ -4663,17 +4673,16 @@ static std::vector<float> attn_block(Block & b, State & S, const std::vector<flo
         gemv_dev(b.hc_attn_up, g_aq, g_ad, g_gate, s);
         launch_hc_pre_quant(g_xn, g_gate, g_mixed, NEMBD, 0.25f, g_aq, g_ad, 1, s);
     }
-    gemv_dev(b.wq, aqm, adm, g_qg, s);            // 2 x G4: q and its gate, interleaved per head
     if (g_idx_on) {
-        const DT * wj[4] = {&b.wk, &b.wv, &b.iq, &b.ik};
-        float * oj[4] = {g_kf, g_vf, g_iq, g_ik};
-        gemv_multi1<4>(wj, aqm, adm, oj, s);
+        const DT * wj[5] = {&b.wq, &b.wk, &b.wv, &b.iq, &b.ik};
+        float * oj[5] = {g_qg, g_kf, g_vf, g_iq, g_ik};
+        gemv_multi1<5>(wj, aqm, adm, oj, s);
         launch_head_rmsnorm_rope(g_iq, b.iq_norm, g_iqn, 4, 128, 1, t, ROPE_BASE, s, 1, 1e-6f, ROT);
         idx_update_one(b, S, g_ik, t, s);
     } else {
-        const DT * wj[2] = {&b.wk, &b.wv};
-        float * oj[2] = {g_kf, g_vf};
-        gemv_multi1<2>(wj, aqm, adm, oj, s);
+        const DT * wj[3] = {&b.wq, &b.wk, &b.wv};
+        float * oj[3] = {g_qg, g_kf, g_vf};
+        gemv_multi1<3>(wj, aqm, adm, oj, s);
     }
     // R104: the split is a kernel, not a 64 KB round trip -- no sync, no copy, no host loop
     k_attn_qg_qnorm_rope_had<<<NQH, WAVE, 0, s>>>(g_qg, b.q_norm, g_qnr, g_attn_gate, g_aq2, g_ad2,
@@ -8144,12 +8153,14 @@ int main(int argc, char ** argv) {
         // one expert of one block costs all three packs; the dense set, the KV cache and the workspace
         // are already allocated, so what is left is the arena's, minus a headroom for the pieces that
         // still allocate per call (the sampler's logits, the trace)
-        // R154: 256 MB is the remaining small-allocation reserve (head logits, sampler, MTP capture);
-        // the 1 GB reserve used to be arbitrary and stopped the hot-KV cache from fitting beside a
-        // full 256-expert arena at batch 4 / ctx 256K.  Batch/server state pools are accounted below.
-        // R154: with host KV the working set is smaller and 256 MB is enough for the post-arena
-        // slices/stage allocations; the legacy VRAM-KV path keeps its old 1 GB reserve.
-        size_t headroom = (size_t)(g_host_kv ? 256 : 1024) * 1024 * 1024;
+        // R162: always keep at least 1 GB of VRAM free at all times for the desktop/compositor and
+        // the small post-arena allocations (head logits, sampler, MTP capture, slices).  The old
+        // 256 MB host-KV reserve left the running engine within 256 MB of a 16 GB card's limit and
+        // could starve the desktop when it needed a new scanout/GPU buffer.  Batch/server state
+        // pools and the pre_n slice scratch are still added below.
+        size_t headroom = (size_t)1024 * 1024 * 1024;
+        if (const char * e = getenv("GFX906_QWEN4_VRAM_RESERVE_MB"))
+            headroom = (size_t)std::max(256, atoi(e)) * 1024 * 1024;
         if (mtp_k > 0) {
             headroom += (size_t)NEXP * (Bmtp.ex_gate.slab + Bmtp.ex_up.slab + Bmtp.ex_down.slab);
         }

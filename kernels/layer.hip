@@ -1437,6 +1437,10 @@ __device__ inline void bitonic64(unsigned long long &key, int lane) {
     }
 }
 
+__device__ int g_r162_sd_ctr = 0;
+__device__ int g_r162_sd_flag = 0;
+__device__ int g_r162_sd_task = 0;
+
 template <int PER, bool BALLOT>
 __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __restrict__ assign,
                                     float * __restrict__ rweight, const int * __restrict__ slot_of,
@@ -1445,11 +1449,136 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
                                     const float * __restrict__ sh_g = nullptr,
                                     const float * __restrict__ sh_u = nullptr,
                                     int8_t * __restrict__ sh_qs = nullptr,
-                                    __half * __restrict__ sh_d = nullptr, int sh_nblk = 0) {
+                                    __half * __restrict__ sh_d = nullptr, int sh_nblk = 0,
+                                    const int8_t * __restrict__ sd_wq = nullptr,
+                                    const __half * __restrict__ sd_wd = nullptr,
+                                    int8_t * __restrict__ sd_aq = nullptr,
+                                    __half * __restrict__ sd_ad = nullptr,
+                                    float * __restrict__ sd_out = nullptr,
+                                    int sd_rows = 0, int sd_nblk = 0, int gen = 0,
+                                    int task_base = 0) {
     extern __shared__ double smoe[];
     double * red = smoe;
     double * pe = smoe + blockDim.x;
     const int i = threadIdx.x;
+    const int sw_blocks = (sh_nblk > 0) ? 1 + (sh_nblk + 3) / 4 : 1;
+    // R162: append the shared-expert down GEMV (LPR16 narrow shape, K=512) to the same grid.
+    // Those blocks wait only on the swiglu flag, so they overlap the router block's remaining work
+    // instead of waiting for the whole kernel to finish; row arithmetic is k_gemv_q8s_narrow<1,16>.
+    // Deadlock-free swiglu queue: every non-router block claims at most one swiglu task, so the
+    // work is done no matter which block IDs the scheduler runs first.  The counters are monotonic
+    // (host passes the claim base; the done counter is mod `sw_tasks`), so no reset race.
+    const int sw_tasks = sw_blocks - 1;
+    const bool do_sd = sd_wq && (int)blockIdx.x >= sw_blocks;
+    if (sd_wq && (int)blockIdx.x > 0) {
+        __shared__ int stask;
+        if (i == 0) stask = atomicAdd(&g_r162_sd_task, 1) - task_base;
+        __syncthreads();
+        const int task = stask;
+        if (task < sw_tasks) {
+            if (i < 128) {
+                const int blk = task * 4 + (i >> 5);
+                const int el = i & 31;
+                if (blk < sh_nblk) {
+                    const int idx = blk * QK8_0 + el;
+                    const float x = sh_g[idx];
+                    const float v = (x / (1.f + expf(-x))) * sh_u[idx];
+                    float amax = fabsf(v);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+                    const float dd = amax / 127.f;
+                    const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+                    sh_qs[idx] = (int8_t)lrintf(v * rcp);
+                    if (el == 0) sh_d[blk] = __float2half(dd);
+                }
+            }
+            __syncthreads();
+            __threadfence();
+            if (i == 0) {
+                const int done = atomicAdd(&g_r162_sd_ctr, 1);
+                if ((done % sw_tasks) == sw_tasks - 1) {
+                    __threadfence();
+                    g_r162_sd_flag = gen;
+                }
+            }
+        }
+        if (!do_sd) return;
+    }
+    if (do_sd) {
+        const int b0 = (int)blockIdx.x - sw_blocks;
+        if (i == 0) {
+            // R162: no swiglu worker blocks (sh_nblk == 0) means no producer; never spin forever.
+            while (sw_tasks > 0 && atomicAdd(&g_r162_sd_flag, 0) != gen) {}
+            __threadfence();
+        }
+        __syncthreads();
+        constexpr int LPR = 16;
+        const int lane = (int)(threadIdx.x % WAVE);
+        const int wave = (int)(threadIdx.x / WAVE);
+        const int nwave = (int)(blockDim.x / WAVE);
+        const int me = lane % LPR;
+        const int grp = lane / LPR;
+        const bool ok = me < sd_nblk;
+        int a[8];
+        float as;
+        if (ok) {
+            const int4 * ap = reinterpret_cast<const int4 *>(sd_aq) + 2 * me;
+            const int4 a0 = ap[0], a1 = ap[1];
+            a[0] = a0.x; a[1] = a0.y; a[2] = a0.z; a[3] = a0.w;
+            a[4] = a1.x; a[5] = a1.y; a[6] = a1.z; a[7] = a1.w;
+            as = __half2float(sd_ad[me]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) a[j] = 0;
+            as = 0.f;
+        }
+        const int sd_blocks = (int)gridDim.x - sw_blocks;
+        const int RW = WAVE / LPR;
+        const int stride = sd_blocks * nwave * RW;
+        const int base0 = (b0 * nwave + wave) * RW;
+        for (int base = base0; base < sd_rows; base += stride) {
+            const int want = base + grp;
+            const int row = want < sd_rows ? want : sd_rows - 1;
+            float acc = 0.f;
+            if (ok) {
+                const int4 * wp = reinterpret_cast<const int4 *>(sd_wq + (size_t)row * sd_nblk * 32);
+                const int4 w0 = wp[me], w1 = wp[sd_nblk + me];
+                const int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                const float wscale = __half2float(sd_wd[(size_t)row * sd_nblk + me]);
+                acc = wscale * as * (float)dot8_ilp4(w, a);
+            }
+            float v = acc;
+#pragma unroll
+            for (int off = LPR / 2; off > 0; off >>= 1) v += xor_bcast(v, off);
+            if (me == 0 && want < sd_rows) sd_out[row] = v;
+        }
+        return;
+    }
+    // R162: the shared-expert swiglu + Q8 pack is independent of the router top-k; run it on
+    // extra blocks (four Q8 blocks a block, 128 values) alongside the router instead of two
+    // serial passes in the router's single block.  Per-value arithmetic and the 32-lane amax
+    // reduction are unchanged.
+    if (sd_wq) { if ((int)blockIdx.x > 0) return; }
+    if ((int)blockIdx.x > 0) {
+        const int sb = (int)blockIdx.x - 1;
+        if (i < 128) {
+            const int blk = sb * 4 + (i >> 5);
+            const int el = i & 31;
+            if (blk < sh_nblk) {
+                const int idx = blk * QK8_0 + el;
+                const float x = sh_g[idx];
+                const float v = (x / (1.f + expf(-x))) * sh_u[idx];
+                float amax = fabsf(v);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+                const float dd = amax / 127.f;
+                const float rcp = dd != 0.f ? 1.f / dd : 0.f;
+                sh_qs[idx] = (int8_t)lrintf(v * rcp);
+                if (el == 0) sh_d[blk] = __float2half(dd);
+            }
+        }
+        return;
+    }
     // R159: sort the 256 keys bitonically instead of one wave doing 8 serial max+ballot rounds.
     // R160: do the two sorts with shfl_xor in registers (5.3 us vs 9.9 us in shared memory).
     __shared__ unsigned long long sk[256];
@@ -1499,24 +1628,23 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
     __threadfence_block();
     __syncthreads();
 
-    // R159: the reduction tree is the same exact binary tree, but once s <= 64 the active lanes are
-    // all in wave 0, so only a wave sync is needed between those stages; full block barriers are kept
-    // only around s = 128 and after the final result is published.
+    // R162: fold the 256 -> 64 stage of each reduction into the four values a wave-0 lane loads,
+    // then run the remaining 64 -> 1 stages with shuffles.  The tree pairing and double-add order
+    // are the same as the shared-memory version (`(r[i]+r[i+128]) + (r[i+64]+r[i+192])`, then
+    // 32..1), so the result is bit-identical, with no 128-wide barrier stage.
+    __shared__ double smx;
     double mx = -1e300;
     for (int e = i; e < nexp; e += blockDim.x) mx = fmax(mx, (double)logits[e]);
     red[i] = mx;
     __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (s > 64) {
-            if (i < s) red[i] = fmax(red[i], red[i + s]);
-            __syncthreads();
-        } else if (i < 64) {
-            if (i < s) red[i] = fmax(red[i], red[i + s]);
-            __syncwarp();
-        }
+    if (i < 64) {
+        double v = fmax(fmax(red[i], red[i + 128]), fmax(red[i + 64], red[i + 192]));
+#pragma unroll
+        for (int s = 32; s > 0; s >>= 1) v = fmax(v, __shfl_xor(v, s));
+        if (i == 0) smx = v;
     }
     __syncthreads();
-    mx = red[0];
+    mx = smx;
     double p = 0.0;
     for (int e = i; e < nexp; e += blockDim.x) {
         const double v = exp((double)logits[e] - mx);
@@ -1525,17 +1653,14 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
     }
     red[i] = p;
     __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (s > 64) {
-            if (i < s) red[i] += red[i + s];
-            __syncthreads();
-        } else if (i < 64) {
-            if (i < s) red[i] += red[i + s];
-            __syncwarp();
-        }
+    if (i < 64) {
+        double v = (red[i] + red[i + 128]) + (red[i + 64] + red[i + 192]);
+#pragma unroll
+        for (int s = 32; s > 0; s >>= 1) v = v + __shfl_xor(v, s);
+        if (i == 0) smx = v;
     }
     __syncthreads();
-    const double sum = red[0];
+    const double sum = smx;
     if (i < k) {
         const int e = assign[i].x;
         const int sl = slot_of[e];
@@ -1550,28 +1675,6 @@ __global__ void k_router_topk_setup(const float * __restrict__ logits, int2 * __
         for (int r = 0; r < k; ++r)
             weight[r] = (float)(red[r] / s8);
     }
-    // R161: the shared expert's swiglu + Q8 pack rides in the same single block after the router
-    // (one 512-value row = 16 Q8 blocks; two 256-thread passes, same per-32 block math as
-    // k_moe_swiglu_quant).  Saves a launch per FFN block.
-    if (sh_g && sh_u && sh_qs && sh_d) {
-        const int el = i & 31;
-        const int half = (i >> 5) & 1;
-        for (int pass = 0; pass < 2; ++pass) {
-            const int idx = pass * 256 + i;
-            const int blk = pass * 8 + (i >> 5);
-            if (blk >= sh_nblk * 2) break;
-            const float x = sh_g[idx];
-            const float v = (x / (1.f + expf(-x))) * sh_u[idx];
-            float amax = fabsf(v);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
-            const float dd = amax / 127.f;
-            const float rcp = dd != 0.f ? 1.f / dd : 0.f;
-            sh_qs[idx] = (int8_t)lrintf(v * rcp);
-            if (el == 0) sh_d[blk] = __float2half(dd);
-        }
-        (void)half;
-    }
 }
 
 inline void launch_router_topk_setup(const float * logits, int2 * assign, float * rweight,
@@ -1579,16 +1682,46 @@ inline void launch_router_topk_setup(const float * logits, int2 * assign, float 
                                      int nexp, int k, hipStream_t s,
                                      const float * sh_g = nullptr, const float * sh_u = nullptr,
                                      int8_t * sh_qs = nullptr, __half * sh_d = nullptr,
-                                     int sh_nblk = 0) {
+                                     int sh_nblk = 0,
+                                     const void * sd_wq = nullptr, const void * sd_wd = nullptr,
+                                     int8_t * sd_aq = nullptr, __half * sd_ad = nullptr,
+                                     float * sd_out = nullptr, int sd_rows = 0, int sd_nblk = 0) {
     const int threads = 256;
+    const bool swiglu_ok = sh_g && sh_u && sh_qs && sh_d && sh_nblk > 0;
+    const int sw_blocks = swiglu_ok ? 1 + (sh_nblk + 3) / 4 : 1;
+    const bool sd_args = sd_wq && sd_wd && sd_aq && sd_ad && sd_out && sd_rows > 0 && sd_nblk > 0;
+    if (sd_args && !swiglu_ok) {
+        // R162: the down GEMV consumes the swiglu pack; a sd-only launch would wait on a producer
+        // that does not exist.  Reject the invalid combination instead of hanging the GPU.
+        fprintf(stderr, "launch_router_topk_setup: shared-down fusion requires shared swiglu args\n");
+        abort();
+    }
+    int sd_blocks = 0;
+    if (sd_args) {
+        if (sd_nblk > 16) { fprintf(stderr, "launch_router_topk_setup: sd_nblk %d > 16\n", sd_nblk); abort(); }
+        sd_blocks = (sd_rows + 15) / 16;
+    }
+    const int grid = sw_blocks + sd_blocks;
+    static int gen = 0;
+    static int task_base = 0;
+    int base = 0;
+    if (sd_blocks) {
+        ++gen;
+        base = task_base;
+        task_base += grid - 1;
+    }
     if (nexp == 128)
-        k_router_topk_setup<2, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
+        k_router_topk_setup<2, true><<<grid, threads, 2 * threads * sizeof(double), s>>>(
             logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k,
-            sh_g, sh_u, sh_qs, sh_d, sh_nblk);
+            sh_g, sh_u, sh_qs, sh_d, sh_nblk,
+            (const int8_t *)sd_wq, (const __half *)sd_wd, sd_aq, sd_ad, sd_out,
+            sd_rows, sd_nblk, gen, base);
     else
-        k_router_topk_setup<8, true><<<1, threads, 2 * threads * sizeof(double), s>>>(
+        k_router_topk_setup<8, true><<<grid, threads, 2 * threads * sizeof(double), s>>>(
             logits, assign, rweight, slot_of, as_g, as_d, weight, nexp, k,
-            sh_g, sh_u, sh_qs, sh_d, sh_nblk);
+            sh_g, sh_u, sh_qs, sh_d, sh_nblk,
+            (const int8_t *)sd_wq, (const __half *)sd_wd, sd_aq, sd_ad, sd_out,
+            sd_rows, sd_nblk, gen, base);
 }
 
 // ---------------------------------------------------------------- router fused (R39)

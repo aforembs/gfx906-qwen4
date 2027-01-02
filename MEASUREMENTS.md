@@ -10333,3 +10333,41 @@ hybrid `--arena-slabs 1` p275 chunk8 tokens2 `cmp` **IDENTICAL** to `/tmp/hy_new
 chunk 8/16/64 and p2100 state-load logits all match the R160 baseline); `make smoke` rc 0;
 `r26_forward` **549/549**; single-MTP vs non-MTP greedy text identical (p275 tokens8).  Not re-measured
 this rung: long-context 236K prefill/decode and server/batch paths (R160 numbers above).
+
+## R162 — Decode latency pass 4 + 1 GB VRAM reserve + router fusion guard (2027-01-02)
+
+**R162 raises 4K p2100 decode to 94.9-95.3 tok/s with chunk/state logits bit-identical, and fixes the
+desktop-starvation / GPU-hang hazards found while profiling.**
+
+- **Decode latency (p2100 ctx4096 chunk64 state-load, 32 tokens):** paired interleaved runs vs R161
+  (`/tmp/r161src/build/r27_runner`): R161 **89.8 / 89.2 / 89.5 tok/s** -> R162 **95.3 / 95.0 / 94.9
+  tok/s** (~+6%).  Changes (all bit-identical): QSA short-context (`n_pool <= 2048`) single-block
+  512-thread top-k emitting ascending order with ballot masks over up to 4 pool chunks (instead of
+  the 45-stage shared bitonic sort), plus 4-wave shuffle suffix scan for the 256-bin histogram;
+  router `k_router_topk_setup` runs shared-expert swiglu+Q8 on extra blocks instead of two serial
+  passes in block 0, and appends the shared-down GEMV blocks (`LPR16`, K=512) to the same grid
+  waiting on a monotonic generation flag; router max/sum reductions fold the 256->64 stage into
+  wave-0 loads then 64->1 shuffle tree; ROWS=3 MoE-union kernel arms for single-token `nassign < 32`
+  across IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S/IQ3_XXS (more blocks per pass, same row/reduction order) and
+  hoisted IQ3_S lane super-block column / sub-block j; Q8 GEMV deep arm for `M <= 8192 && nblk 64`
+  (`M 2048 nblk 128` already deep); `k_hc_down_tail_quant` 65x256 (was 52x320), `k_hc_up_pre_quant`
+  1024 threads (one row a group; marginal, left in tree), PLE key/value fused into `gemv_multi1<2>`.
+- **VRAM reserve:** arena headroom is now always **1024 MB** (was 1024 VRAM-KV / 256 host-KV),
+  overridable with `GFX906_QWEN4_VRAM_RESERVE_MB` (clamped >=256 MB).  Measured p2100 decode VRAM
+  used **9.93 -> 11.76 GB peak** with ~5 GB free on the 17.16 GB card, vs the R161 binary climbing
+  to 13.85 GB and risking the desktop/compositor.  The 1 GB headroom still accounts for the
+  post-arena small allocations and server/batch pools below it.
+- **Router fusion safety:** `launch_router_topk_setup` now rejects a shared-down-GEMV launch without
+  shared-swiglu args with an error + `abort()` (previously an experimental benchmark calling it with
+  `sd_*` but no `sh_*` hung the GPU spinning on `g_r162_sd_flag`; rc 134 GPU hang/desktop crash).
+  The swiglu wait loop is also guarded by `sw_tasks > 0`.
+- **Rejected / reverted:** selected attention with 32 splits (`NS=32`) at single-token decode gave
+  96.2-96.7 tok/s (~+2) but changed chunk-64 logits (max |d| 0.28 after fixing the in-launcher
+  16-split combine mismatch) -> reverted to 16 splits to keep the bit-identity gate.  `gsz=2`
+  selected-attention heads re-confirmed no gain (~94.7 vs ~94.8 tok/s), reverted.  `k_hc_up_pre_quant`
+  1024-thread variant was marginal (95.1/95.6/94.9 vs ~94.7-95.0) and bit-identical, left in tree.
+- **Gates (final tree):** `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03**;
+  `r26_forward` **549/549**; `make smoke` rc 0; p3155 chunk64 tokens2 `--dump-logits` `cmp`
+  **IDENTICAL** to `/tmp/ref64.bin`; p2100 state-load tokens2 `cmp` **IDENTICAL** to
+  `/tmp/state_ref.bin`.  Not re-measured this rung: chunk 128/256, hybrid p275, long-context 236K
+  prefill/decode and serve/batch (R160/R161 values above).

@@ -3,13 +3,13 @@
 MoE inference engine for **AMD gfx906** (Radeon Pro VII, 16 GB) targeting
 **Qwen4-35B-A3B** (`qwen4exp`: 40 hybrid GDN/attention blocks, 256 experts
 top-8, PLE/engram, Q8 KV cache). `PLAN.md` is the design and gates;
-`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R161);
+`MEASUREMENTS.md` is every measured rung and rejected experiment (R1-R162);
 `PREFILL.md` is the prefill/serving plan.  The second-model target is **NemoChonk**
 (Mistral 5 NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active, `nemochonk`),
 replacing the earlier Qwen3.8 scale-target references; it is a separate port target,
 not yet implemented in this qwen4exp runner.
 
-## Status (R161)
+## Status (R162)
 
 - **Correctness**: `r26_forward` checks the real GGUF forward pass against
   llama.cpp dumps (37 rungs, **549 checks**). Runner prompt gate:
@@ -40,6 +40,14 @@ not yet implemented in this qwen4exp runner.
   and selected-attention combine+post-gate fusions) raises 4K p2100 decode
   **~86 -> 89-90 tok/s** (median ~11.5 -> **~11.0-11.2 ms/token**, p90 ~11.5),
   with chunk 64/128/256, hybrid p275 and state-load logits bit-identical to R160.
+  R162 raises 4K p2100 decode **89.2-89.8 -> 94.9-95.3 tok/s** (chunk-64 and state-load
+  logits bit-identical): QSA single-block 512-thread short-context top-k + 4-wave shuffle
+  suffix scan, router grid overlaps shared-expert swiglu blocks and the shared-down GEMV
+  (with a launch-time guard that aborts on a swiglu-less down launch instead of spinning),
+  shuffle router reductions, ROWS-3 single-token MoE union grids, IQ3_S lane-offset hoist,
+  deep Q8 GEMV dispatch for `M <= 8192` / `nblk 64`, HC-down 65x256 and HC-up 1024-thread
+  variants, and PLE key/value `gemv_multi1`.  Rejected: 32-split selected attention (+2
+  tok/s but changed logits -> reverted), gsz=2 attention (no gain).
 - **Decode**: device FFN + expert arena + hybrid residency + host-resident KV
   tier (auto at ctx >= 131072) with a VRAM mirror of cells < 2048 and a
   direct-mapped hot cache of QSA-selected blocks.  **~77-90 tok/s** single-seq
@@ -48,9 +56,11 @@ not yet implemented in this qwen4exp runner.
   aggregate** batch 4 p1820 ctx 256K, **106.8 tok/s aggregate** batch 2 fox
   ctx 256K (was 35.2).  Host-KV
   and VRAM-KV logits are byte-identical.  VRAM budget fixed (`state_bytes` 2x
-  overcount removed, server/batch omit unused global KV, 256 MB host-KV
-  headroom + pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M
-  max-batch 2 now start).  R156: single-token decode uses multi-block QSA
+  overcount removed, server/batch omit unused global KV, **always >=1 GB free**
+  VRAM headroom (`GFX906_QWEN4_VRAM_RESERVE_MB` override, clamped >=256 MB) +
+  pre_n slice reserve; ctx 256K max-batch 4 + mtp4 and ctx 1M max-batch 2 now
+  start.  R162 measured p2100 decode peak 11.76 GB used on the 17.16 GB card
+  (R161 binary 13.85 GB), leaving ~5 GB free while the desktop runs).  R156: single-token decode uses multi-block QSA
   top-k + sorted 512-index list (identical set/order) instead of the fused
   single-CU kernel: 678 -> 62.5 us/layer at 65536 pools (10.8x).  R158 fused
   the launch-gap producers/packs (`hc_norm/pre/tail`, swiglu, post+norm,
@@ -181,6 +191,7 @@ Key flags:
 - `--mtp 2|4`, `--verify GOLDEN`, `--dump-logits FILE`, `--profile`, `--trace FILE`
 - MTP env: `GFX906_QWEN4_MTP_BATCH=1` (batched verify; opt-in VRAM), `GFX906_QWEN4_EXACT_GEMV=1`
 - GEMV log: `GFX906_QWEN4_GEMV_LOG=FILE` (per-launch shape log, now includes single-token `gemv_dev`)
+- VRAM reserve: `GFX906_QWEN4_VRAM_RESERVE_MB=N` (default 1024 MB, minimum 256 MB)
 
 ## Layout
 

@@ -3530,7 +3530,9 @@ inline void launch_gemv_soa_any(const void * Wq, const void * Wd, const void * A
     // R159: M=2048, nblk=128 (ssm_out / wo, 40 launches a token) is 26.5 us on the register/SLOTS
     // kernel against 19.5 us on the LDS-staged deep arm (r59 microbench); same per-lane block order
     // and same butterfly reduction, verified bit-identical.
-    else if (gemv_soa_ok(nblk) && !(BATCH == 1 && nblk > 64 && M > 512))
+    else if (gemv_soa_ok(nblk) &&
+             !(BATCH == 1 && M > 512 &&
+               (nblk > 64 || (nblk == 64 && M <= 8192))))
         launch_gemv_soa<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);
     else if (BATCH <= 1 || (size_t)BATCH * (size_t)nblk * 36u <= 65536u)
         launch_gemv_soa_deep<BATCH, DOT4>(Wq, Wd, Aq, Ad, out, M, nblk, s);

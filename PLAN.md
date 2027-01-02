@@ -1410,3 +1410,33 @@ of R158; it raised 4K decode ~24% and 236K decode ~20%.
    non-MTP text identical.  Not re-measured: long-context 236K and serve/batch (R160 values above).
 3. **Still open:** single-stream >=110 tok/s at 4K and 256K (compute floor; 256K long-context
    re-measure pending); 8 h soak / p99 latency; NemoChonk port.
+
+## 14. Status after R162 and what is left (2027-01-02)
+
+**R162 is the fourth single-stream decode-latency pass and the VRAM/safety hardening pass; it raises
+4K decode to 94.9-95.3 tok/s with bit-identical chunk/state logits, and leaves the 110 tok/s gate
+open.**
+
+1. **Decode latency (R162, p2100 ctx4096 chunk64 state-load, 32 tokens):** paired against R161:
+   89.8/89.2/89.5 -> **95.3/95.0/94.9 tok/s** (~+6%).  Changes: QSA short-context (n_pool <= 2048)
+   single-block 512-thread top-k with ballot-mask ascending emission + 4-wave shuffle histogram
+   suffix scan; router `k_router_topk_setup` overlaps shared-expert swiglu blocks and the
+   shared-down GEMV on the same grid (monotonic flags, no reset race) and uses shuffle max/sum
+   reductions; ROWS=3 MoE unions for single-token `nassign < 32` (IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S/
+   IQ3_XXS) + IQ3_S hoisted lane offsets; Q8 GEMV deep arm for M <= 8192 / nblk 64; HC-down
+   65x256 grid; HC-up 1024 threads (marginal, bit-identical); PLE key/value `gemv_multi1<2>`.
+   Rejected: 32-split selected attention (+2 tok/s, changed logits -> reverted); gsz=2 attention
+   (no gain).  Remaining budget is still dense GEMV/attention/GDN compute; trace: 795 kernels/step,
+   GPU 10.82 ms of 11.11 ms span (2.6% gap), head span ~8 ms dominates decode.
+2. **VRAM reserve and GPU safety:** arena headroom is always >= 1 GB
+   (`GFX906_QWEN4_VRAM_RESERVE_MB`, default 1024, min 256 MB), so the desktop stays alive on the
+   16 GB card (p2100 decode peak 11.76 GB vs R161 binary 13.85 GB, ~5 GB free).  A shared-down
+   launch without shared-swiglu args now prints an error and aborts instead of spinning forever on
+   the GPU; the swiglu wait loop is guarded (`sw_tasks > 0`).  Cause of the earlier desktop crash
+   (experimental `bench_router3` calling `launch_router_topk_setup` with `sd_*` only) is closed.
+3. **Gates:** `--verify` argmax **198**, max |dlogit| **1.152e+00**, KL **5.937e-03** unchanged;
+   `r26_forward` **549/549**; `make smoke` rc 0; chunk64 p3155 tokens2 `cmp` identical to
+   `/tmp/ref64.bin`; p2100 state-load tokens2 `cmp` identical to `/tmp/state_ref.bin`.
+4. **Still open:** single-stream >= 110 tok/s at 4K and 256K (compute floor); re-measure chunk
+   128/256, hybrid p275, long-context 236K and serve/batch on the final tree; 8 h soak / p99
+   latency; NemoChonk port.
